@@ -62,7 +62,7 @@ vec3 lampAt(int i,vec3 p,vec3 n,out vec3 l,bool soft){
 
 inline const char* kMeshVS = R"(
 layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec3 c; layout(location=3) in vec3 m;
-out vec3 col; centroid out vec3 wp,wn; out vec2 uv; flat out int mat;
+out vec3 wp,col; centroid out vec3 wn; out vec2 uv; flat out int mat;
 void main(){
   wp=p;wn=n;col=c;mat=int(m.x);uv=m.yz;
   if((mat==6||mat==8)&&p.z<-4.3&&abs(p.x)<15.&&p.z>-18.){  // a light breeze in the garden
@@ -133,7 +133,7 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
 )";
 
 inline const char* kMeshFS = R"(
-in vec3 col; centroid in vec3 wp,wn; in vec2 uv; flat in int mat; layout(location=0) out vec4 o;
+in vec3 wp,col; centroid in vec3 wn; in vec2 uv; flat in int mat; layout(location=0) out vec4 o;
 float grain(vec2 u){  // wood: rings pulled along the length, and fine pores
   float w=noise(u*vec2(7.,.9))*2.6+noise(u*vec2(22.,2.2))*.6;
   float ring=abs(fract(u.x*9.+w)-.5)*2.;
@@ -141,7 +141,8 @@ float grain(vec2 u){  // wood: rings pulled along the length, and fine pores
 }
 vec3 tilt(vec3 n,float h,float k){  // bumps from a height
   vec3 dx=dFdx(wp),dy=dFdy(wp),a=cross(dy,n),b=cross(n,dx); float det=dot(dx,a);
-  return normalize(abs(det)*n-sign(det)*k*(dFdx(h)*a+dFdy(h)*b)+n*1e-12);
+  vec3 r=normalize(abs(det)*n-sign(det)*k*(dFdx(h)*a+dFdy(h)*b)+n*1e-12); float c=dot(r,n);
+  return c>.6?r:n;  // false, also for not-a-number: an edge, where heights jump
 }
 void main(){
   if(mat==7){o=vec4(col*2.4/sky.w,1);return;}
