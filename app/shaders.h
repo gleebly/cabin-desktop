@@ -62,7 +62,7 @@ vec3 lampAt(int i,vec3 p,vec3 n,out vec3 l,bool soft){
 
 inline const char* kMeshVS = R"(
 layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec3 c; layout(location=3) in vec3 m;
-out vec3 wp,wn,col; out vec2 uv; flat out int mat;
+out vec3 col; centroid out vec3 wp,wn; out vec2 uv; flat out int mat;
 void main(){
   wp=p;wn=n;col=c;mat=int(m.x);uv=m.yz;
   if((mat==6||mat==8)&&p.z<-4.3&&abs(p.x)<15.&&p.z>-18.){  // a light breeze in the garden
@@ -81,7 +81,8 @@ layout(binding=1) uniform sampler2D tvTex;
 vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
   vec3 v=normalize(eye.xyz-p),r=reflect(-v,n); float nv=max(dot(n,v),.02);
   float pw=2./(rough*rough*rough*rough+.0005),norm=(pw+2.)*.125;
-  float fr=f0+(max(1.-rough,f0)-f0)*pow(1.-nv,5.);
+  float fr=f0+(max(1.-rough,f0)-f0)*pow(1.-max(nv,.10),5.);
+  fr*=smoothstep(.0,.13,dot(gn,v));  // the last sliver of a rounded edge would mirror what is behind it
   vec3 dif=around(p,n),spec=vec3(0);
   // sun or moon
   float nl=dot(n,sunDir.xyz);
@@ -132,7 +133,7 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
 )";
 
 inline const char* kMeshFS = R"(
-in vec3 wp,wn,col; in vec2 uv; flat in int mat; layout(location=0) out vec4 o;
+in vec3 col; centroid in vec3 wp,wn; in vec2 uv; flat in int mat; layout(location=0) out vec4 o;
 float grain(vec2 u){  // wood: rings pulled along the length, and fine pores
   float w=noise(u*vec2(7.,.9))*2.6+noise(u*vec2(22.,2.2))*.6;
   float ring=abs(fract(u.x*9.+w)-.5)*2.;
@@ -156,10 +157,10 @@ void main(){
     float g=grain(uv*vec2(1.,1.)+vec2(id*31.,id*57.)),fine=noise(uv*vec2(420.,14.)+id*90.);
     c*=mix(.82,1.12,id)*mix(vec3(1),vec3(1.03,.98,.92),h2(vec2(b,row)));
     c*=mix(1.,mix(.86,1.05,g),.35+.65*near)*mix(1.,mix(.88,1.06,fine),near);
-    float w=mat==9?.004:.0018,seam=smoothstep(0.,max(w,px*.8),min(e.x,e.y)); float far=clamp(w*3./max(px,1e-5),0.,1.);
+    float w=mat==9?.004:.0018,seam=smoothstep(0.,max(w,px*1.6),min(e.x,e.y)); float far=clamp(w*1.7/max(px,1e-5),0.,1.);
     c*=mix(1.,mix(.28,1.,seam),far);
     rough=mix(.36,.50,g*.5+fine*.5); if(mat==9||gn.y<.5||!inside(wp)) rough=.68; f0=.04;
-    n=tilt(gn,(smoothstep(0.,.006,min(e.x,e.y))*.0012+g*.00010)*near,1.);
+    n=tilt(gn,(smoothstep(0.,.006,min(e.x,e.y))*.0012*smoothstep(.35,1.,near)+g*.00010*near),1.);
   }else if(mat==2){
     float near=clamp(.003/max(px,1e-5),0.,1.),g=grain(uv),fine=noise(uv*vec2(420.,14.));
     c*=mix(1.,mix(.76,1.08,g),.4+.6*near)*mix(1.,mix(.88,1.06,fine),near)*mix(.9,1.08,noise(uv*vec2(3.,.5)));
@@ -180,7 +181,7 @@ void main(){
   else {float near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.); float t=fbm((abs(gn.y)>.5?wp.xz:abs(gn.x)>.5?wp.zy:wp.xy)*38.); n=tilt(gn,t*.0016*near,1.); rough=.9;}
   vec3 x=shade(wp,n,gn,c,rough,f0,through);
   if(!inside(wp)){float k=1.-exp(-max(dist-14.,0.)*.007); x=mix(x,skyBase(normalize(vec3(wp.x-eye.x,1.5,wp.z-eye.z))),k*.7); x*=tvSize.z;}
-  o=vec4(min(x,vec3(60)),1);
+  o=vec4(min(x,vec3(9)),1);  // brighter specks would survive edge smoothing as dots
 })";
 
 inline const char* kSkyVS = R"(
@@ -237,7 +238,7 @@ vec3 seen(vec3 o,vec3 d){
   vec3 p=o+d*t+n*.01; float nl=dot(n,sunDir.xyz); vec3 e=around(p,n);
   if(nl>0.) e+=sunCol.rgb*nl*sunAt(p+n*.03,0);
   for(int i=0;i<6;i++){if((i==5)==inside(p))continue; vec3 l,c=lampAt(i,p,n,l,false); e+=c*max(dot(n,l),0.);}
-  return bk[hit].rgb*e;
+  vec3 k=bk[hit].rgb; return mix(vec3(dot(k,vec3(.3,.59,.11))),k,.42)*1.12*e;  // full colour would paint the white walls orange
 }
 void main(){
   ivec3 id=ivec3(gl_GlobalInvocationID); if(any(greaterThanEqual(id,N))) return;

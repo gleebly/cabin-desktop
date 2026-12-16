@@ -442,7 +442,7 @@ const Lamp* lamps() {
   static const Lamp l[kLamps] = {
       {{0, 2.78f, .95f}, {0, -1, -.1f}, warm * 3.4f, 1.05f},            // over the pit
       {{-4.5f, 2.66f, .25f}, {-.80f, -.75f, 0}, warm * 3.2f, 1.12f},    // washes the shelf
-      {{4.75f, 2.08f, -2.2f}, {0, -1, 0}, warm * 2.4f, 1.12f},          // bazaar pendant
+      {{4.75f, 2.08f, -2.2f}, {0, -1, 0}, warm * 1.6f, 1.12f},          // bazaar pendant
       {{5.0f, 2.80f, 2.1f}, {.25f, -1, 0}, V3{1, .88f, .72f} * 2.6f, 1.05f},  // workbench
       {{2.12f, .88f, kZ1 - .25f}, {0, -1, -.35f}, warm * .9f, 1.25f},   // lamp on the cabinet
       {{-4.2f, 2.55f, -4.45f}, {0, -1, -.35f}, warm * 3.0f, 1.15f, true},  // patio

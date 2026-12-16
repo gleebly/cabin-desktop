@@ -261,7 +261,7 @@ void Scene::begin(const View& v) {
   if (moved) light(v.hour), litHour_ = v.hour, dirty_ = true;
   bool out = c.pos.z < kZ0 - .1f || c.pos.z > kZ1 + .2f;
   // Eyes adjust on the way out; from inside, the garden is shown darker than it would be.
-  float want = out ? mix(2.6f, .42f, f_.sky[0]) : mix(2.2f, 2.4f, f_.sky[0]), dim = out ? 1 : mix(1.25f, .40f, smooth(0, 1, f_.sky[0] + f_.sky[1] * .7f));
+  float want = out ? mix(2.6f, .42f, f_.sky[0]) : mix(2.2f, 2.75f, f_.sky[0]), dim = out ? 1 : mix(1.25f, .36f, smooth(0, 1, f_.sky[0] + f_.sky[1] * .7f));
   float step = jump || !f_.sky[3] ? 1 : .05f;
   f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
   glBindBufferBase(GL_UNIFORM_BUFFER, 0, frameUbo_);
