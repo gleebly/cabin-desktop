@@ -67,7 +67,6 @@ double now() {
   return double(t.tv_sec) + double(t.tv_nsec) / 1e9;
 }
 
-
 }  // namespace
 
 struct Xwm::Impl {
@@ -76,7 +75,9 @@ struct Xwm::Impl {
   int W = 0, H = 0;
   std::string auth, lockPath, sockPath;
   int number = -1, listenFd = -1;
-  wl_event_source* listenSrc = nullptr;
+  wl_event_source *listenSrc = nullptr, *retrySrc = nullptr;
+  double startedAt = 0;
+  int failures = 0;  // in a row
 
   // Running server
   wl_client* client = nullptr;
@@ -177,6 +178,21 @@ struct Xwm::Impl {
                                        [](int, uint32_t, void* d) { static_cast<Impl*>(d)->launch(); return 0; }, this);
   }
 
+  // The client that woke us is still waiting, so listening again at once would start
+  // a server that cannot run over and over. Waits longer each time.
+  void retry() {
+    int wait = std::min(30, 1 << std::min(failures++, 5));
+    if (!retrySrc)
+      retrySrc = wl_event_loop_add_timer(wl_display_get_event_loop(wl), [](void* d) {
+        auto* self = static_cast<Impl*>(d);
+        wl_event_source_remove(self->retrySrc);
+        self->retrySrc = nullptr;
+        self->arm();
+        return 0;
+      }, this);
+    if (retrySrc) wl_event_source_timer_update(retrySrc, wait * 1000);
+  }
+
   void launch() {  // the first client is waiting in the socket's backlog
     wl_event_source_remove(listenSrc);
     listenSrc = nullptr;
@@ -185,6 +201,7 @@ struct Xwm::Impl {
         pipe2(rdy, O_CLOEXEC | O_NONBLOCK)) {
       std::perror("cabin: Xwayland");
       for (int fd : {wls[0], wls[1], wms[0], wms[1], rdy[0], rdy[1]}) if (fd >= 0) ::close(fd);
+      retry();
       return;
     }
     std::vector<std::string> args{"Xwayland", display(), "-rootless", "-auth", auth, "-listenfd", std::to_string(listenFd),
@@ -213,13 +230,21 @@ struct Xwm::Impl {
     posix_spawnattr_destroy(&at);
     for (int fd : {wls[1], wms[1], rdy[1]}) ::close(fd);
     if (e) {
-      std::fprintf(stderr, "cabin: cannot start Xwayland: %s\n", strerror(e));
+      if (!failures) std::fprintf(stderr, "cabin: cannot start Xwayland: %s\n", strerror(e));
       for (int fd : {wls[0], wms[0], rdy[0]}) ::close(fd);
-      return;  // not re-armed: the same client would trigger it forever
+      retry();
+      return;
     }
+    startedAt = now();
     wmFd = wms[0];
     readyFd = rdy[0];
     client = wl_client_create(wl, wls[0]);
+    if (!client) {  // out of memory; without its connection the server exits by itself
+      ::close(wls[0]);
+      teardown();
+      retry();
+      return;
+    }
     gone.self = this;
     gone.l.notify = [](wl_listener* l, void*) { reinterpret_cast<ClientGone*>(l)->self->stopped(); };
     wl_client_add_destroy_listener(client, &gone.l);
@@ -230,6 +255,8 @@ struct Xwm::Impl {
     client = nullptr;
     teardown();
     ev.stopped();
+    if (now() - startedAt < 10) { retry(); return; }
+    failures = 0;
     arm();  // the next X11 client gets a fresh server
   }
 
@@ -295,14 +322,21 @@ struct Xwm::Impl {
   void set(uint32_t w, AtomId a, xcb_atom_t type, uint8_t fmt, const void* d, size_t n) {
     xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, atom[a], type, fmt, uint32_t(n), d);
   }
-  std::string prop(uint32_t w, xcb_atom_t a, xcb_atom_t* type = nullptr, bool del = false) {
-    Reply r(xcb_get_property_reply(c, xcb_get_property(c, del, w, a, XCB_GET_PROPERTY_TYPE_ANY, 0, del ? 0x1fffffff : 4096), nullptr));
+  // Every question to the server that waits for its answer stops the room for a moment.
+  // So ask for all properties first, and take the answers afterwards.
+  using Asked = xcb_get_property_cookie_t;
+  Asked ask(uint32_t w, xcb_atom_t a) { return xcb_get_property(c, 0, w, a, XCB_GET_PROPERTY_TYPE_ANY, 0, 4096); }
+  std::string take(Asked q, xcb_atom_t* type = nullptr) {
+    Reply r(xcb_get_property_reply(c, q, nullptr));
     if (type) *type = r ? r->type : 0;
     if (!r) return "";
     return std::string(static_cast<char*>(xcb_get_property_value(r.r)), size_t(xcb_get_property_value_length(r.r)));
   }
-  std::vector<uint32_t> prop32(uint32_t w, xcb_atom_t a) {
-    std::string s = prop(w, a);
+  std::string takeData(xcb_atom_t* type = nullptr) {  // a piece of the X11 clipboard; deletes it, which asks for the next
+    return take(xcb_get_property(c, 1, wm, atom[A_CABIN_DATA], XCB_GET_PROPERTY_TYPE_ANY, 0, 0x1fffffff), type);
+  }
+  std::vector<uint32_t> take32(Asked q) {
+    std::string s = take(q);
     std::vector<uint32_t> v(s.size() / 4);
     if (!v.empty()) memcpy(v.data(), s.data(), v.size() * 4);
     return v;
@@ -318,56 +352,65 @@ struct Xwm::Impl {
   }
 
   // ---- window properties and placement -------------------------------------------------
-  void readTitle(XWin& w) {
-    w.title = prop(w.win, atom[A_NET_WM_NAME]);
-    if (w.title.empty()) w.title = prop(w.win, XCB_ATOM_WM_NAME);
+  void readTitle(XWin& w) { title(w, ask(w.win, atom[A_NET_WM_NAME]), ask(w.win, XCB_ATOM_WM_NAME)); }
+  void title(XWin& w, Asked name, Asked old) {
+    std::string plain = take(old);
+    w.title = take(name);
+    if (w.title.empty()) w.title = plain;
     w.title.resize(std::min<size_t>(w.title.size(), 512));
   }
-  void readHints(XWin& w) {
+  void readHints(XWin& w) { hints(w, xcb_icccm_get_wm_normal_hints(c, w.win), xcb_icccm_get_wm_hints(c, w.win), ask(w.win, atom[AWM_PROTOCOLS])); }
+  void hints(XWin& w, Asked normal, Asked wm_, Asked protocols) {
     xcb_size_hints_t sh{};
-    w.minW = w.minH = w.maxW = w.maxH = 0;
-    if (xcb_icccm_get_wm_normal_hints_reply(c, xcb_icccm_get_wm_normal_hints(c, w.win), &sh, nullptr)) {
-      if (sh.flags & XCB_ICCCM_SIZE_HINT_P_MIN_SIZE) w.minW = sh.min_width, w.minH = sh.min_height;
-      if (sh.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE) w.maxW = sh.max_width, w.maxH = sh.max_height;
-    }
+    w.maxW = w.maxH = 0;
+    if (xcb_icccm_get_wm_normal_hints_reply(c, normal, &sh, nullptr) && (sh.flags & XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)) w.maxW = sh.max_width, w.maxH = sh.max_height;
     xcb_icccm_wm_hints_t wh{};
     w.takesInput = true;
-    if (xcb_icccm_get_wm_hints_reply(c, xcb_icccm_get_wm_hints(c, w.win), &wh, nullptr) && (wh.flags & XCB_ICCCM_WM_HINT_INPUT)) w.takesInput = wh.input;
+    if (xcb_icccm_get_wm_hints_reply(c, wm_, &wh, nullptr) && (wh.flags & XCB_ICCCM_WM_HINT_INPUT)) w.takesInput = wh.input;
     w.takeFocus = w.canDelete = false;
-    for (uint32_t a : prop32(w.win, atom[AWM_PROTOCOLS])) {
+    for (uint32_t a : take32(protocols)) {
       w.takeFocus |= a == atom[AWM_TAKE_FOCUS];
       w.canDelete |= a == atom[AWM_DELETE_WINDOW];
     }
   }
-  void readEmu(XWin& w) {
-    auto v = prop32(w.win, atom[A_XWAYLAND_RANDR_EMU_MONITOR_RECTS]);
+  void readEmu(XWin& w) { emu(w, ask(w.win, atom[A_XWAYLAND_RANDR_EMU_MONITOR_RECTS])); }
+  void emu(XWin& w, Asked rects) {
+    auto v = take32(rects);
     bool ok = v.size() >= 4 && v[2] > 0 && v[3] > 0 && int(v[2]) <= W && int(v[3]) <= H;
     w.emuW = ok ? int(v[2]) : 0;
     w.emuH = ok ? int(v[3]) : 0;
   }
   void readAll(XWin& w) {
-    readTitle(w);
-    readHints(w);
-    readEmu(w);
-    std::string k = prop(w.win, XCB_ATOM_WM_CLASS);  // "instance\0class\0"
-    auto z = k.find('\0');
-    w.cls = z == std::string::npos ? k : std::string(k.c_str() + z + 1);
-    auto t = prop32(w.win, XCB_ATOM_WM_TRANSIENT_FOR);
+    auto name = ask(w.win, atom[A_NET_WM_NAME]), oldName = ask(w.win, XCB_ATOM_WM_NAME), normal = xcb_icccm_get_wm_normal_hints(c, w.win),
+         wmHints = xcb_icccm_get_wm_hints(c, w.win), protocols = ask(w.win, atom[AWM_PROTOCOLS]),
+         rects = ask(w.win, atom[A_XWAYLAND_RANDR_EMU_MONITOR_RECTS]), cls = ask(w.win, XCB_ATOM_WM_CLASS),
+         transient = ask(w.win, XCB_ATOM_WM_TRANSIENT_FOR), winType = ask(w.win, atom[A_NET_WM_WINDOW_TYPE]),
+         state = ask(w.win, atom[A_NET_WM_STATE]), claimedPid = ask(w.win, atom[A_NET_WM_PID]);
+    xcb_res_client_id_spec_t spec{w.win, XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID};
+    auto realPid = xcb_res_query_client_ids(c, 1, &spec);
+
+    title(w, name, oldName);
+    hints(w, normal, wmHints, protocols);
+    emu(w, rects);
+    std::string k = take(cls);  // "instance\0class\0"
+    std::string instance = k.c_str();
+    w.cls = instance.size() < k.size() ? std::string(k.c_str() + instance.size() + 1) : "";
+    if (w.cls.empty()) w.cls = instance;
+    auto t = take32(transient);
     w.transientFor = !t.empty() && t[0] != screen->root && t[0] != w.win ? t[0] : 0;
     w.dialog = w.transientFor;
-    if (auto ty = prop32(w.win, atom[A_NET_WM_WINDOW_TYPE]); !ty.empty())
+    if (auto ty = take32(winType); !ty.empty())
       for (auto a : {A_NET_WM_WINDOW_TYPE_DIALOG, A_NET_WM_WINDOW_TYPE_UTILITY, A_NET_WM_WINDOW_TYPE_SPLASH, A_NET_WM_WINDOW_TYPE_TOOLBAR})
         w.dialog |= ty[0] == atom[a];
-    auto st = prop32(w.win, atom[A_NET_WM_STATE]);
+    auto st = take32(state);
     w.fullscreen = std::find(st.begin(), st.end(), atom[A_NET_WM_STATE_FULLSCREEN]) != st.end();
     // The X server knows the real pid; _NET_WM_PID is whatever the app claims.
-    xcb_res_client_id_spec_t spec{w.win, XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID};
-    if (Reply r(xcb_res_query_client_ids_reply(c, xcb_res_query_client_ids(c, 1, &spec), nullptr)); r)
+    w.pid = 0;
+    if (Reply r(xcb_res_query_client_ids_reply(c, realPid, nullptr)); r)
       for (auto it = xcb_res_query_client_ids_ids_iterator(r.r); it.rem; xcb_res_client_id_value_next(&it))
         if ((it.data->spec.mask & XCB_RES_CLIENT_ID_MASK_LOCAL_CLIENT_PID) && xcb_res_client_id_value_value_length(it.data) > 0)
           w.pid = pid_t(xcb_res_client_id_value_value(it.data)[0]);
-    if (!w.pid)
-      if (auto v = prop32(w.win, atom[A_NET_WM_PID]); !v.empty()) w.pid = pid_t(v[0]);
+    if (auto v = take32(claimedPid); !w.pid && !v.empty()) w.pid = pid_t(v[0]);
   }
 
   // Normal windows fill the TV; dialogs and fixed-size windows are centred.
@@ -479,6 +522,8 @@ struct Xwm::Impl {
           w.win = e->window;
           w.overrideRedirect = e->override_redirect;
           if (Reply r(xcb_get_geometry_reply(c, xcb_get_geometry(c, e->window), nullptr)); r) w.x = r->x, w.y = r->y, w.w = r->width, w.h = r->height;
+          uint32_t m = XCB_EVENT_MASK_PROPERTY_CHANGE;
+          xcb_change_window_attributes(c, e->window, XCB_CW_EVENT_MASK, &m);
           wins[e->window] = w;
         }
         break;
@@ -615,9 +660,11 @@ struct Xwm::Impl {
     nextRead();
   }
   void readChunk() {
-    std::string s = prop(wm, atom[A_CABIN_DATA], nullptr, true);
+    std::string s = takeData();
     readDeadline = now() + 5;
-    if (s.empty() || inbound.size() + s.size() > (256u << 20)) finishRead();
+    bool tooMuch = inbound.size() + s.size() > (256u << 20);
+    if (tooMuch) inbound.clear();  // nothing is better than a part that looks whole
+    if (s.empty() || tooMuch) finishRead();
     else inbound += s;
   }
   void selectionNotify(xcb_selection_notify_event_t* e) {
@@ -626,9 +673,12 @@ struct Xwm::Impl {
       std::vector<std::string> mimes;
       if (e->property) {
         auto add = [&](std::string s) { if (std::find(mimes.begin(), mimes.end(), s) == mimes.end()) mimes.push_back(std::move(s)); };
-        for (uint32_t a : prop32(wm, atom[A_CABIN_TARGETS])) {
-          if (a == atom[AUTF8_STRING]) { add(kUtf8Mime), add("text/plain"); continue; }
-          Reply r(xcb_get_atom_name_reply(c, xcb_get_atom_name(c, a), nullptr));
+        auto targets = take32(ask(wm, atom[A_CABIN_TARGETS]));
+        std::vector<xcb_get_atom_name_cookie_t> names;
+        for (uint32_t a : targets) names.push_back(xcb_get_atom_name(c, a));
+        for (size_t i = 0; i < targets.size(); ++i) {
+          Reply r(xcb_get_atom_name_reply(c, names[i], nullptr));
+          if (targets[i] == atom[AUTF8_STRING]) { add(kUtf8Mime), add("text/plain"); continue; }
           if (!r) continue;
           std::string n(xcb_get_atom_name_name(r.r), size_t(xcb_get_atom_name_name_length(r.r)));
           if (n.find('/') != std::string::npos) add(n);
@@ -640,7 +690,7 @@ struct Xwm::Impl {
     if (!reading || wants.empty() || e->target != wants.front().target) return;
     if (!e->property) { finishRead(); return; }
     xcb_atom_t type = 0;
-    std::string s = prop(wm, atom[A_CABIN_DATA], &type, true);
+    std::string s = takeData(&type);
     if (type == atom[AINCR]) { incr = true; return; }  // large data arrives in pieces
     inbound = std::move(s);
     finishRead();
@@ -654,7 +704,7 @@ struct Xwm::Impl {
       ssize_t n = 0;
       if (q->off < q->data.size()) n = write(f, q->data.data() + q->off, q->data.size() - q->off);
       if (n > 0) q->off += size_t(n), q->deadline = now() + 10;
-      if ((n < 0 && errno != EAGAIN) || q->off >= q->data.size() || (mask & WL_EVENT_ERROR)) q->self->endWrite(q);
+      if ((n < 0 && errno != EAGAIN && errno != EINTR) || q->off >= q->data.size() || (mask & WL_EVENT_ERROR)) q->self->endWrite(q);
       return 0;
     }, &w);
     if (!w.src) ::close(fd), writers.pop_back();
@@ -686,9 +736,11 @@ struct Xwm::Impl {
     if (r.target == atom[ATARGETS]) {
       std::vector<xcb_atom_t> t{atom[ATARGETS]};
       if (!text.empty()) t.push_back(atom[AUTF8_STRING]);
+      std::vector<xcb_intern_atom_cookie_t> asked;
       for (auto& m : offered)
-        if (m.find('/') != std::string::npos)
-          if (Reply a(xcb_intern_atom_reply(c, xcb_intern_atom(c, 0, uint16_t(m.size()), m.c_str()), nullptr)); a) t.push_back(a->atom);
+        if (m.find('/') != std::string::npos) asked.push_back(xcb_intern_atom(c, 0, uint16_t(m.size()), m.c_str()));
+      for (auto q : asked)
+        if (Reply a(xcb_intern_atom_reply(c, q, nullptr)); a) t.push_back(a->atom);
       xcb_change_property(c, XCB_PROP_MODE_REPLACE, r.requestor, r.property, XCB_ATOM_ATOM, 32, uint32_t(t.size()), t.data());
       answer(r, true);
       return;
@@ -706,15 +758,18 @@ struct Xwm::Impl {
       auto* s = static_cast<Reader*>(d);
       char buf[65536];
       ssize_t n = read(f, buf, sizeof buf);
-      if (n > 0) { s->data.append(buf, size_t(n)); s->deadline = now() + 10; }
-      else if (n == 0 || errno != EAGAIN) s->self->endRead(s, n == 0);
+      if (n > 0) {
+        s->data.append(buf, size_t(n)), s->deadline = now() + 10;
+        if (s->data.size() > s->self->readLimit()) s->self->endRead(s, false);
+      } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+        s->self->endRead(s, n == 0);
+      }
       return 0;
     }, &q);
     if (!q.src) { ::close(fd[0]); readers.pop_back(); answer(r, false); }
   }
+  size_t readLimit() { return size_t(xcb_get_maximum_request_length(c)) * 4 - 64; }  // about 16 MB
   void endRead(Reader* s, bool ok) {
-    size_t limit = size_t(xcb_get_maximum_request_length(c)) * 4 - 64;  // about 16 MB
-    ok = ok && s->data.size() <= limit;
     if (ok) xcb_change_property(c, XCB_PROP_MODE_REPLACE, s->req.requestor, s->req.property, s->req.target, 8, uint32_t(s->data.size()), s->data.data());
     answer(s->req, ok);
     wl_event_source_remove(s->src);
@@ -733,14 +788,16 @@ struct Xwm::Impl {
 };
 
 Xwm::Xwm() : p(new Impl) {}
-Xwm::~Xwm() {
+Xwm::~Xwm() { shutdown(); }
+void Xwm::shutdown() {
   if (p->client) wl_list_remove(&p->gone.l.link);
   p->teardown();
-  if (p->listenSrc) wl_event_source_remove(p->listenSrc);
+  for (auto* s : {p->listenSrc, p->retrySrc}) if (s) wl_event_source_remove(s);
   if (p->listenFd >= 0) ::close(p->listenFd);
   if (!p->sockPath.empty()) unlink(p->sockPath.c_str());
   if (!p->lockPath.empty()) unlink(p->lockPath.c_str());
   if (!p->auth.empty()) unlink(p->auth.c_str());
+  p = std::make_unique<Impl>();
 }
 
 bool Xwm::init(wl_display* wl, int w, int h, XwmEvents ev, std::string* err) {
@@ -757,7 +814,7 @@ void Xwm::poll() {
     char buf[32];
     ssize_t n = read(p->readyFd, buf, sizeof buf);
     if (n > 0) p->connect();
-    if (n >= 0) ::close(p->readyFd), p->readyFd = -1;
+    if (n >= 0 || (errno != EAGAIN && errno != EINTR)) ::close(p->readyFd), p->readyFd = -1;
   }
   if (!p->c || xcb_connection_has_error(p->c)) return;  // the client-destroy listener cleans up
   while (xcb_generic_event_t* e = xcb_poll_for_event(p->c)) {

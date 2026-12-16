@@ -664,7 +664,7 @@ class Cabin {
       }
       case SDL_EVENT_MOUSE_BUTTON_DOWN:
       case SDL_EVENT_MOUSE_BUTTON_UP: button(e.button.button, e.button.down); break;
-      case SDL_EVENT_MOUSE_WHEEL: wheel(e.wheel.integer_x, -e.wheel.integer_y); break;
+      case SDL_EVENT_MOUSE_WHEEL: wheel(e.wheel.x, -e.wheel.y, e.wheel.integer_x, -e.wheel.integer_y); break;
       default: break;
     }
   }
@@ -1152,12 +1152,13 @@ class Cabin {
       wl.pointerButton(map[b], down, ms());
     }
   }
-  void wheel(int dx, int dy) {
+  // x and y: in clicks, a touchpad moves by parts of one. dx and dy: the whole ones.
+  void wheel(float x, float y, int dx, int dy) {
     if (!menu.items.empty()) { if (dy) menuMove(dy > 0 ? 1 : -1); return; }
     if (search.open) return;
     if (bazaar.isOpen()) { if (dy) bazaar.wheel(dy); return; }
     if (music.isOpen()) { if (dy) music.wheel(dy); return; }
-    if (appInput()) { wl.pointerAxis(dx, dy, ms()); return; }
+    if (appInput()) { wl.pointerAxis(x, y, dx, dy, ms()); return; }
     if (look.kind == Hit::Tv && dy) volume(dy < 0 ? "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" : "set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     if (look.kind == Hit::Player && dy) {
       music.louder(dy < 0 ? 5 : -5);

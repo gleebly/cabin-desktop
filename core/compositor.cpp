@@ -10,11 +10,12 @@
 #include <xkbcommon/xkbcommon.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <map>
-#include <new>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "idle-inhibit-unstable-v1-server.h"
@@ -228,7 +229,7 @@ struct DataSource {
 struct Offer {
   Compositor* owner;
   wl_resource* res;
-  DataSource* src;  // drags only; clipboard offers read the current selection
+  DataSource* src;  // null once it is gone or may no longer be read
   bool dnd;
   bool accepted = false, dropped = false;
   uint32_t action = 0;
@@ -240,7 +241,6 @@ struct Drag {
   DataSource* src = nullptr;  // null: the app moves something within itself
   Surface* icon = nullptr;
   Surface* target = nullptr;
-  Offer* offer = nullptr;
 };
 
 struct RelPointer {
@@ -283,6 +283,23 @@ wl_resource* make(wl_client* c, const wl_interface* i, int v, uint32_t id) {
   wl_resource* r = wl_resource_create(c, i, v, id);
   if (!r) wl_client_post_no_memory(c);
   return r;
+}
+
+// Appends to an array, if there is memory for it.
+template <class T> void push(wl_array* a, T v) {
+  if (void* p = wl_array_add(a, sizeof v)) memcpy(p, &v, sizeof v);
+}
+
+int memfd(const char* name, const void* data, size_t n) {  // read-only for whoever gets it; -1 on failure
+  int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+  for (size_t at = 0; fd >= 0 && at < n;) {
+    ssize_t k = write(fd, static_cast<const char*>(data) + at, n - at);
+    if (k < 0 && errno == EINTR) continue;
+    if (k <= 0) { ::close(fd); return -1; }
+    at += size_t(k);
+  }
+  if (fd >= 0) fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
+  return fd;
 }
 
 template <class T> void drop(std::vector<T>& v, const T& x) { v.erase(std::remove(v.begin(), v.end(), x), v.end()); }
@@ -331,7 +348,7 @@ struct Compositor::Impl {
   std::map<WindowId, WindowTarget> targets;
   WindowId nextId = 1;
 
-  std::vector<wl_resource*> pointers, keyboards, dataDevices, seats;
+  std::vector<wl_resource*> pointers, keyboards, dataDevices;
   WindowId focusWin = 0;  // has the keyboard
   WindowId ptrWin = 0;    // has the pointer
   Surface* kbFocus = nullptr;
@@ -387,31 +404,35 @@ struct Compositor::Impl {
     return s ? s->xdg : nullptr;
   }
   void dirty(Surface* s) {
-    if (auto* r = root(xdgOf(s))) targets[r->id].dirty = true;
+    touch(root(xdgOf(s)));
+  }
+  void touch(XdgSurface* x) {  // without a role yet it has no id, and nothing to draw
+    if (x && x->id) targets[x->id].dirty = true;
   }
 
-  static void placeTree(Surface* s, int x, int y, std::vector<Placed>& out) {
-    if (!s->hasContent) return;
+  static constexpr int kDeep = 64;  // no app nests windows further; one that does must not exhaust our stack
+  static void placeTree(Surface* s, int x, int y, std::vector<Placed>& out, int depth = 0) {
+    if (!s->hasContent || depth > kDeep) return;
     for (Surface* c : s->stack) {
       if (!c) out.push_back({s, x, y});
-      else placeTree(c, x + c->x, y + c->y, out);
+      else placeTree(c, x + c->x, y + c->y, out, depth + 1);
     }
   }
   // gx, gy: where this surface's window geometry origin lands on the TV.
-  void placeXdg(XdgSurface* x, int gx, int gy, std::vector<Placed>& out) {
-    if (!x->mapped || !x->surface) return;
+  void placeXdg(XdgSurface* x, int gx, int gy, std::vector<Placed>& out, int depth = 0) {
+    if (!x->mapped || !x->surface || depth > kDeep) return;
     if (auto* w = x->xwin ? xwm.find(x->xwin) : nullptr) gx = w->x, gy = w->y;  // X11 positions are absolute
     Rect g = x->geometry();
     placeTree(x->surface, gx - g.x, gy - g.y, out);
     for (auto* c : xdgs)
-      if (c->parent == x && c->popup) placeXdg(c, gx + c->popupRect.x, gy + c->popupRect.y, out);
+      if (c->parent == x && c->popup) placeXdg(c, gx + c->popupRect.x, gy + c->popupRect.y, out, depth + 1);
     for (auto* c : xdgs)
       if (c->parent == x && c->isTop()) {
         Rect cg = c->geometry();
-        placeXdg(c, (W - cg.w) / 2, (H - cg.h) / 2, out);
+        placeXdg(c, std::max(0, (W - cg.w) / 2), std::max(0, (H - cg.h) / 2), out, depth + 1);  // as in origin()
       }
     for (auto* c : xdgs)
-      if (c->parent == x && c->xMenu) placeXdg(c, 0, 0, out);
+      if (c->parent == x && c->xMenu) placeXdg(c, 0, 0, out, depth + 1);
   }
   std::vector<Placed> layout(WindowId id) {
     std::vector<Placed> out;
@@ -422,9 +443,9 @@ struct Compositor::Impl {
     return out;
   }
   // Where an xdg surface's geometry origin currently is on the TV.
-  void origin(XdgSurface* x, int& ox, int& oy) {
-    if (x->popup && x->parent) {
-      origin(x->parent, ox, oy);
+  void origin(XdgSurface* x, int& ox, int& oy, int depth = 0) {
+    if (x->popup && x->parent && depth <= kDeep) {
+      origin(x->parent, ox, oy, depth + 1);
       ox += x->popupRect.x;
       oy += x->popupRect.y;
     } else {
@@ -515,7 +536,10 @@ struct Compositor::Impl {
         s->held.set(nullptr);
         s->dmabuf.reset();
         s->hasContent = false;
+        s->cursorPx.clear();
+        if (s == cursorSurface) setCursor(Cursor::Hidden);  // taking the picture away is how to hide it
       } else if (st.dmabuf) {
+        s->cursorPx.clear();
         s->dmabuf = st.dmabuf;
         s->held.set(st.buffer.res);
         s->texW = st.dmabuf->w;
@@ -560,11 +584,35 @@ struct Compositor::Impl {
 
   void updateCursor() {
     Surface* s = cursorSurface;
-    if (!s || s->cursorPx.empty()) return;  // keep the previous one until there is an image
+    if (!s || !s->hasContent) return;  // keep the previous one until there is an image
+    if (s->cursorPx.empty() && s->dmabuf) readPixels(s);
+    if (s->cursorPx.empty()) { setCursor(Cursor::Default); return; }  // too large to be one, or unreadable
     cursor.kind = Cursor::Image;
     cursor.w = s->texW, cursor.h = s->texH;
     cursor.argb = s->cursorPx;
     ++cursor.serial;
+  }
+  // A cursor drawn on the GPU: the host wants it as pixels.
+  static void readPixels(Surface* s) {
+    const int w = s->texW, h = s->texH;
+    if (w < 1 || h < 1 || w > 256 || h > 256) return;
+    GLuint fbo;
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->dmabuf->tex, 0);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+      std::vector<uint8_t> px(size_t(w) * size_t(h) * 4);
+      glPixelStorei(GL_PACK_ALIGNMENT, 4);
+      glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+      s->cursorPx.resize(size_t(w) * size_t(h));
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+          const uint8_t* q = &px[(size_t(s->dmabuf->yInvert ? h - 1 - y : y) * size_t(w) + size_t(x)) * 4];
+          s->cursorPx[size_t(y) * size_t(w) + size_t(x)] = uint32_t(s->alpha ? q[3] : 255) << 24 | uint32_t(q[0]) << 16 | uint32_t(q[1]) << 8 | q[2];
+        }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDeleteFramebuffers(1, &fbo);
   }
   void setCursor(Cursor::Kind k) {
     if (cursor.kind == k && k != Cursor::Image) return;
@@ -627,7 +675,7 @@ struct Compositor::Impl {
     } else {
       wl_client_get_credentials(wl_resource_get_client(x->res), &pid, nullptr, nullptr);
     }
-    targets[x->id].dirty = true;
+    touch(x);
     ev.mapped(x->id, pid);
   }
 
@@ -704,7 +752,7 @@ struct Compositor::Impl {
 
   void unmap(XdgSurface* x) {
     if (!x->mapped) return;
-    if (auto* r = root(x)) targets[r->id].dirty = true;
+    touch(root(x));
     x->mapped = false;
     if (x->surface && ptrFocus && xdgOf(ptrFocus) == x) setPointerFocus(nullptr, 0, 0);
     if (preferred && preferred == x->surface) preferred = nullptr;
@@ -729,7 +777,7 @@ struct Compositor::Impl {
     if (x->top) {
       wl_array st;
       wl_array_init(&st);
-      auto add = [&](uint32_t v) { *static_cast<uint32_t*>(wl_array_add(&st, 4)) = v; };
+      auto add = [&](uint32_t v) { push(&st, v); };
       bool big = !x->parent;
       if (big) add(XDG_TOPLEVEL_STATE_MAXIMIZED);
       if (x->fullscreen) add(XDG_TOPLEVEL_STATE_FULLSCREEN);
@@ -820,7 +868,7 @@ struct Compositor::Impl {
   void sendEnter(wl_resource* k, Surface* s) {
     wl_array arr;
     wl_array_init(&arr);
-    for (uint32_t key : keys) *static_cast<uint32_t*>(wl_array_add(&arr, 4)) = key;
+    for (uint32_t key : keys) push(&arr, key);
     wl_keyboard_send_enter(k, serial(), s->res, &arr);
     wl_array_release(&arr);
     sendMods(k);
@@ -830,6 +878,7 @@ struct Compositor::Impl {
     wl_client* oldc = kbFocus ? wl_resource_get_client(kbFocus->res) : nullptr;
     if (kbFocus) each(keyboards, kbFocus, [&](wl_resource* k) { wl_keyboard_send_leave(k, serial(), kbFocus->res); });
     kbFocus = s;
+    updateConstraint();  // they need the keyboard as well as the pointer
     if (!s) return;
     if (wl_resource_get_client(s->res) != oldc)
       for (auto* d : dataDevices)
@@ -916,6 +965,11 @@ struct Compositor::Impl {
   }
 
   wl_resource* makeOffer(wl_resource* dev, DataSource* src, bool dnd);
+  // Copied or selected text goes to the app in use only, and an offer kept from earlier
+  // does not give access to what was copied since.
+  bool mayRead(wl_resource* offer, const Offer* o, const DataSource* current) const {
+    return o->src && o->src == current && kbFocus && wl_resource_get_client(kbFocus->res) == wl_resource_get_client(offer);
+  }
   void sendSelection(wl_resource* dev);
   void setSelection(DataSource* n);
   void sendPrimary(wl_resource* dev);
@@ -927,6 +981,7 @@ struct Compositor::Impl {
   // ---- setup --------------------------------------------------------------
   bool initGl(std::string* err);
   bool initKeymap(std::string* err);
+  bool loadKeymap(std::string* err);
   std::shared_ptr<DmaBuf> import(DmaParams& p, int w, int h, uint32_t format, uint32_t flags);
   void globals();
 
@@ -1045,7 +1100,7 @@ void I::surfaceGone(wl_resource* r) {
   I* p = of(s->owner);
   if (p->preferred == s) p->preferred = nullptr;
   if (p->drag.icon == s) p->drag.icon = nullptr;
-  if (p->drag.target == s) p->drag.target = nullptr, p->drag.offer = nullptr;
+  if (p->drag.target == s) p->drag.target = nullptr;
   for (auto& [r2, is] : p->inhibitors) if (is == s) is = nullptr;
   if (p->cursorSurface == s) p->cursorSurface = nullptr, p->setCursor(Cursor::Hidden);
   if (p->active && p->active->s == s) p->active = nullptr;
@@ -1247,7 +1302,9 @@ const struct xdg_surface_interface I::xdgSurfaceImpl = {
         [](wl_client* c, wl_resource* r, uint32_t id, wl_resource* pr, wl_resource* posr) {
           auto* x = ud<XdgSurface>(r);
           if (x->top || x->popup) { wl_resource_post_error(r, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED, "role already set"); return; }
-          if (!pr || ud<XdgSurface>(pr) == x) { wl_resource_post_error(r, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT, "popup needs a parent"); return; }
+          bool bad = !pr;
+          for (auto* a = pr ? ud<XdgSurface>(pr) : nullptr; a && !bad; a = a->parent) bad = a == x;  // nor may it descend from itself
+          if (bad) { wl_resource_post_error(r, XDG_WM_BASE_ERROR_INVALID_POPUP_PARENT, "popup needs a parent"); return; }
           x->popup = make(c, &xdg_popup_interface, wl_resource_get_version(r), id);
           if (!x->popup) return;
           x->parent = ud<XdgSurface>(pr);
@@ -1370,7 +1427,7 @@ const struct wl_data_offer_interface I::dataOfferImpl = {
         [](wl_client*, wl_resource* r, const char* m, int fd) {
           auto* o = ud<Offer>(r);
           I* p = I::of(o->owner);
-          DataSource* s = o->dnd ? o->src : p->selection;
+          DataSource* s = o->dnd || p->mayRead(r, o, p->selection) ? o->src : nullptr;
           if (s && s == &p->xSelection) { p->xwm.requestClipboard(m, fd); return; }
           if (s) wl_data_source_send_send(s->res, m, fd);
           ::close(fd);
@@ -1408,7 +1465,6 @@ wl_resource* I::makeOffer(wl_resource* dev, DataSource* src, bool dnd) {
       if (v3 && wl_resource_get_version(x) >= 3) wl_data_source_send_cancelled(q->src->res);
       else if (v3) wl_data_source_send_dnd_finished(q->src->res);
     }
-    if (p->drag.offer == q) p->drag.offer = nullptr;
     drop(p->offers, q);
     delete q;
   });
@@ -1429,18 +1485,17 @@ void I::setSelection(DataSource* n) {
 
 void I::dragLeave() {
   if (drag.target) each(dataDevices, drag.target, [](wl_resource* d) { wl_data_device_send_leave(d); });
-  if (drag.offer && !drag.offer->dropped) {
-    if (drag.offer->src) wl_data_source_send_target(drag.offer->src->res, nullptr);
-    drag.offer->src = nullptr;
-  }
-  drag.offer = nullptr;
+  bool had = false;
+  for (auto* o : offers)  // one for each of its data devices
+    if (o->dnd && o->src && o->src == drag.src && !o->dropped) o->src = nullptr, had = true;
+  if (had) wl_data_source_send_target(drag.src->res, nullptr);
   drag.target = nullptr;
 }
 void I::dragMotion(double x, double y, uint32_t ms) {
   int ox = 0, oy = 0;
   Surface* hit = hitTest(x, y, ox, oy);
   if (hit && !drag.src && wl_resource_get_client(hit->res) != drag.client) hit = nullptr;  // private to its app
-  if (auto* r = byId(ptrWin); r && drag.icon) targets[r->id].dirty = true;
+  if (drag.icon) touch(byId(ptrWin));
   auto lx = wl_fixed_from_double(x - ox), ly = wl_fixed_from_double(y - oy);
   if (hit == drag.target) {
     if (hit) each(dataDevices, hit, [&](wl_resource* d) { wl_data_device_send_motion(d, ms, lx, ly); });
@@ -1451,15 +1506,16 @@ void I::dragMotion(double x, double y, uint32_t ms) {
   if (hit)
     each(dataDevices, hit, [&](wl_resource* d) {
       wl_resource* o = drag.src ? makeOffer(d, drag.src, true) : nullptr;
-      if (o) drag.offer = ud<Offer>(o);
       wl_data_device_send_enter(d, serial(), hit->res, lx, ly, o);
     });
 }
 void I::endDrag(bool dropped) {
   if (!drag.active) return;
-  Offer* o = drag.offer;
   bool v3 = drag.src && wl_resource_get_version(drag.src->res) >= 3;
-  bool ok = dropped && drag.target && (!drag.src || (o && o->accepted && (!v3 || wl_resource_get_version(o->res) < 3 || o->action)));
+  Offer* o = nullptr;  // the one that was accepted
+  for (auto* q : offers)
+    if (drag.src && q->dnd && q->src == drag.src && !q->dropped && q->accepted && (!v3 || wl_resource_get_version(q->res) < 3 || q->action)) o = q;
+  bool ok = dropped && drag.target && (!drag.src || o);
   if (ok) {
     if (o) o->dropped = true;
     each(dataDevices, drag.target, [](wl_resource* d) { wl_data_device_send_drop(d); });
@@ -1468,7 +1524,7 @@ void I::endDrag(bool dropped) {
   dragLeave();
   if (!ok && drag.src) wl_data_source_send_cancelled(drag.src->res);
   drag = {};
-  if (auto* r = byId(ptrWin)) targets[r->id].dirty = true;
+  touch(byId(ptrWin));
 }
 
 const struct wl_data_device_interface I::dataDeviceImpl = {
@@ -1523,7 +1579,11 @@ const struct wl_data_device_manager_interface I::ddmImpl = {
           wl_resource* res = make(c, &wl_data_device_interface, wl_resource_get_version(r), id);
           if (!res) return;
           I* p = I::of(OWNER(r));
-          wl_resource_set_implementation(res, &dataDeviceImpl, OWNER(r), [](wl_resource* x) { drop(I::of(OWNER(x))->dataDevices, x); });
+          wl_resource_set_implementation(res, &dataDeviceImpl, OWNER(r), [](wl_resource* x) {
+            I* q = I::of(OWNER(x));
+            drop(q->dataDevices, x);
+            if (q->drag.active && !q->drag.src && q->drag.client == wl_resource_get_client(x)) q->endDrag(false);  // no source tells us when that app goes
+          });
           p->dataDevices.push_back(res);
           if (p->kbFocus && wl_resource_get_client(p->kbFocus->res) == c) p->sendSelection(res);
         },
@@ -1537,7 +1597,9 @@ const struct zwp_primary_selection_source_v1_interface I::primSourceImpl = {
 const struct zwp_primary_selection_offer_v1_interface I::primOfferImpl = {
     .receive =
         [](wl_client*, wl_resource* r, const char* m, int fd) {
-          if (auto* s = I::of(OWNER(r))->primary) zwp_primary_selection_source_v1_send_send(s->res, m, fd);
+          auto* o = ud<Offer>(r);
+          I* p = I::of(o->owner);
+          if (p->mayRead(r, o, p->primary)) zwp_primary_selection_source_v1_send_send(o->src->res, m, fd);
           ::close(fd);
         },
     .destroy = destroyReq,
@@ -1545,7 +1607,13 @@ const struct zwp_primary_selection_offer_v1_interface I::primOfferImpl = {
 void I::sendPrimary(wl_resource* dev) {
   wl_resource* o = primary ? make(wl_resource_get_client(dev), &zwp_primary_selection_offer_v1_interface, 1, 0) : nullptr;
   if (o) {
-    wl_resource_set_implementation(o, &primOfferImpl, self, nullptr);
+    auto* of_ = new Offer{self, o, primary, false};
+    offers.push_back(of_);
+    wl_resource_set_implementation(o, &primOfferImpl, of_, [](wl_resource* x) {
+      auto* q = ud<Offer>(x);
+      drop(I::of(q->owner)->offers, q);
+      delete q;
+    });
     zwp_primary_selection_device_v1_send_data_offer(dev, o);
     for (auto& m : primary->mimes) zwp_primary_selection_offer_v1_send_offer(o, m.c_str());
   }
@@ -1575,6 +1643,7 @@ const struct zwp_primary_selection_device_manager_v1_interface I::primManagerImp
           wl_resource_set_implementation(res, &primSourceImpl, s, [](wl_resource* x) {
             auto* q = ud<DataSource>(x);
             I* p = I::of(q->owner);
+            for (auto* o : p->offers) if (o->src == q) o->src = nullptr;
             if (p->primary == q) p->primary = nullptr, p->setPrimary(nullptr);
             delete q;
           });
@@ -1609,7 +1678,7 @@ const struct zwp_idle_inhibit_manager_v1_interface I::inhibitManagerImpl = {
 const struct wl_buffer_interface I::bufferImpl = {.destroy = destroyReq};
 
 std::shared_ptr<DmaBuf> I::import(DmaParams& p, int w, int h, uint32_t format, uint32_t flags) {
-  static const EGLint keys[4][5] = {
+  static const EGLint attr[4][5] = {
       {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
       {EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
       {EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT},
@@ -1619,9 +1688,9 @@ std::shared_ptr<DmaBuf> I::import(DmaParams& p, int w, int h, uint32_t format, u
   std::vector<EGLint> a{EGL_WIDTH, w, EGL_HEIGHT, h, EGL_LINUX_DRM_FOURCC_EXT, EGLint(format)};
   for (int i = 0; i < 4 && p.planes[i].fd >= 0; ++i) {
     auto& pl = p.planes[i];
-    a.insert(a.end(), {keys[i][0], pl.fd, keys[i][1], EGLint(pl.offset), keys[i][2], EGLint(pl.stride)});
+    a.insert(a.end(), {attr[i][0], pl.fd, attr[i][1], EGLint(pl.offset), attr[i][2], EGLint(pl.stride)});
     if (pl.mod != kModInvalid)
-      a.insert(a.end(), {keys[i][3], EGLint(pl.mod & 0xffffffff), keys[i][4], EGLint(pl.mod >> 32)});
+      a.insert(a.end(), {attr[i][3], EGLint(pl.mod & 0xffffffff), attr[i][4], EGLint(pl.mod >> 32)});
   }
   a.push_back(EGL_NONE);
   auto b = std::make_shared<DmaBuf>();
@@ -1687,9 +1756,9 @@ void I::sendFeedback(wl_client* c, uint32_t id, int version, Compositor* o) {
   zwp_linux_dmabuf_feedback_v1_send_format_table(f, p->formatFd, p->formats.size() * sizeof(FormatMod));
   wl_array dev, idx;
   wl_array_init(&dev);
-  *static_cast<dev_t*>(wl_array_add(&dev, sizeof(dev_t))) = p->device;
+  push(&dev, p->device);
   wl_array_init(&idx);
-  for (size_t i = 0; i < p->formats.size(); ++i) *static_cast<uint16_t*>(wl_array_add(&idx, 2)) = uint16_t(i);
+  for (size_t i = 0; i < p->formats.size(); ++i) push(&idx, uint16_t(i));
   zwp_linux_dmabuf_feedback_v1_send_main_device(f, &dev);
   zwp_linux_dmabuf_feedback_v1_send_tranche_target_device(f, &dev);
   zwp_linux_dmabuf_feedback_v1_send_tranche_flags(f, 0);
@@ -1720,11 +1789,22 @@ const struct wp_viewport_interface I::viewportImpl = {
     .set_source =
         [](wl_client*, wl_resource* r, wl_fixed_t x, wl_fixed_t y, wl_fixed_t w, wl_fixed_t h) {
           if (auto* s = ud<Surface>(r)) {
+            const wl_fixed_t none = wl_fixed_from_int(-1);
+            if ((x != none || y != none || w != none || h != none) && (x < 0 || y < 0 || w <= 0 || h <= 0)) {
+              wl_resource_post_error(r, WP_VIEWPORT_ERROR_BAD_VALUE, "bad source rectangle");
+              return;
+            }
             auto& v = s->pending.vp;
             v.sx = wl_fixed_to_double(x), v.sy = wl_fixed_to_double(y), v.sw = wl_fixed_to_double(w), v.sh = wl_fixed_to_double(h);
           }
         },
-    .set_destination = [](wl_client*, wl_resource* r, int w, int h) { if (auto* s = ud<Surface>(r)) s->pending.vp.dw = w, s->pending.vp.dh = h; },
+    .set_destination =
+        [](wl_client*, wl_resource* r, int w, int h) {
+          auto* s = ud<Surface>(r);
+          if (!s) return;
+          if ((w != -1 || h != -1) && (w <= 0 || h <= 0)) wl_resource_post_error(r, WP_VIEWPORT_ERROR_BAD_VALUE, "bad destination size");
+          else s->pending.vp.dw = w, s->pending.vp.dh = h;
+        },
 };
 const struct wp_viewporter_interface I::viewporterImpl = {
     .destroy = destroyReq,
@@ -1834,8 +1914,7 @@ bool I::initGl(std::string* err) {
   if (egl == EGL_NO_DISPLAY) { *err = "no current EGL context"; return false; }
   if (!epoxy_has_gl_extension("GL_EXT_texture_format_BGRA8888")) { *err = "GL lacks BGRA textures"; return false; }
   prog = glCreateProgram();
-  glAttachShader(prog, compile(GL_VERTEX_SHADER, kVS));
-  glAttachShader(prog, compile(GL_FRAGMENT_SHADER, kFS));
+  for (GLuint s : {compile(GL_VERTEX_SHADER, kVS), compile(GL_FRAGMENT_SHADER, kFS)}) glAttachShader(prog, s), glDeleteShader(s);  // the program keeps them
   glLinkProgram(prog);
   GLint ok = 0;
   glGetProgramiv(prog, GL_LINK_STATUS, &ok);
@@ -1864,27 +1943,36 @@ bool I::initGl(std::string* err) {
   struct stat sb;
   if (!node || stat(node, &sb)) return true;  // software GL: shm only
   device = sb.st_rdev;
-  formatFd = memfd_create("cabin-formats", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-  size_t len = formats.size() * sizeof(FormatMod);
-  if (formatFd < 0 || write(formatFd, formats.data(), len) != ssize_t(len)) return true;
-  fcntl(formatFd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
-  dmabufOk = true;
+  formatFd = memfd("cabin-formats", formats.data(), formats.size() * sizeof(FormatMod));
+  dmabufOk = formatFd >= 0;
   return true;
 }
 
 bool I::initKeymap(std::string* err) {
   xkbCtx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+  return loadKeymap(err);
+}
+// Also when the host's changes while we run. On failure all stays as it was.
+bool I::loadKeymap(std::string* err) {
+  xkb_keymap* keymap = nullptr;
   if (xkbCtx && !keymapText.empty()) keymap = xkb_keymap_new_from_string(xkbCtx, keymapText.c_str(), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
   if (xkbCtx && !keymap) keymap = xkb_keymap_new_from_names(xkbCtx, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);  // honours XKB_DEFAULT_*
   if (!keymap) { *err = "cannot build the keymap (check XKB_DEFAULT_LAYOUT)"; return false; }
-  xkb = xkb_state_new(keymap);
+  xkb_state* st = xkb_state_new(keymap);
   char* str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
-  keymapSize = strlen(str) + 1;
-  keymapFd = memfd_create("cabin-keymap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-  bool ok = keymapFd >= 0 && write(keymapFd, str, keymapSize) == ssize_t(keymapSize);
+  size_t size = str ? strlen(str) + 1 : 0;
+  int fd = str && st ? memfd("cabin-keymap", str, size) : -1;
   free(str);
-  if (!ok) { *err = "cannot share the keymap"; return false; }
-  fcntl(keymapFd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE);
+  if (fd < 0) {
+    if (st) xkb_state_unref(st);
+    xkb_keymap_unref(keymap);
+    *err = "cannot share the keymap";
+    return false;
+  }
+  if (xkb) xkb_state_unref(xkb);
+  if (this->keymap) xkb_keymap_unref(this->keymap);
+  if (keymapFd >= 0) ::close(keymapFd);
+  xkb = st, this->keymap = keymap, keymapFd = fd, keymapSize = size;
   return true;
 }
 
@@ -1948,8 +2036,7 @@ Compositor::~Compositor() {
   p->ev = {};
   if (p->dpy) {
     wl_display_destroy_clients(p->dpy);
-    p->xwm.~Xwm();  // holds event sources, so it goes before the display
-    new (&p->xwm) Xwm;
+    p->xwm.shutdown();  // holds event sources, so it goes before the display
     wl_display_destroy(p->dpy);
   }
   while (!p->targets.empty()) p->dropTarget(p->targets.begin()->first);
@@ -2042,6 +2129,7 @@ void Compositor::pointerRelative(double dx, double dy, uint32_t ms) {
   }
 }
 bool Compositor::dmabufSupported() const { return p->dmabufOk; }
+dev_t Compositor::gpu() const { return p->device; }
 void Compositor::dispatch() {
   wl_event_loop_dispatch(wl_display_get_event_loop(p->dpy), 0);
   if (p->xOk) p->xwm.poll();
@@ -2084,6 +2172,7 @@ unsigned Compositor::texture(WindowId id) {
   if (p->drag.icon && id == p->ptrWin) I::placeTree(p->drag.icon, int(p->ptrX), int(p->ptrY), list);
   for (auto& d : list) {
     Surface* s = d.s;
+    if (s->texW < 1 || s->texH < 1) continue;
     float sx = 0, sy = 0, sw = 1, sh = 1;
     if (s->vp.sw > 0) {
       float bw = float(s->texW) / s->scale, bh = float(s->texH) / s->scale;
@@ -2153,12 +2242,26 @@ void Compositor::focus(WindowId id) {
   p->refocus();
 }
 
+void Compositor::setKeymap(const std::string& text) {
+  if (text.empty() || text == p->keymapText) return;
+  std::string err, was = std::exchange(p->keymapText, text);
+  if (!p->loadKeymap(&err)) {
+    p->keymapText = was;
+    std::fprintf(stderr, "cabin: keeping the old keymap: %s\n", err.c_str());
+    return;
+  }
+  for (uint32_t k : p->keys) xkb_state_update_key(p->xkb, k + 8, XKB_KEY_DOWN);
+  for (auto* k : p->keyboards) wl_keyboard_send_keymap(k, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, p->keymapFd, uint32_t(p->keymapSize));
+  p->each(p->keyboards, p->kbFocus, [&](wl_resource* k) { p->sendMods(k); });
+}
+
 void Compositor::setLocks(bool caps, bool num, uint32_t layout) {
   auto bit = [&](const char* n, bool on) -> xkb_mod_mask_t {
     auto i = xkb_keymap_mod_get_index(p->keymap, n);
     return on && i != XKB_MOD_INVALID ? 1u << i : 0;
   };
-  xkb_state_update_mask(p->xkb, 0, 0, bit(XKB_MOD_NAME_CAPS, caps) | bit("Mod2", num), 0, 0, layout);
+  // Keys held right now stay held.
+  xkb_state_update_mask(p->xkb, xkb_state_serialize_mods(p->xkb, XKB_STATE_MODS_DEPRESSED), xkb_state_serialize_mods(p->xkb, XKB_STATE_MODS_LATCHED), bit(XKB_MOD_NAME_CAPS, caps) | bit("Mod2", num), 0, 0, layout);
   p->each(p->keyboards, p->kbFocus, [&](wl_resource* k) { p->sendMods(k); });
 }
 
@@ -2167,7 +2270,7 @@ void Compositor::pointerMotion(WindowId id, double x, double y, uint32_t ms) {
   bool held = !p->buttons.empty() && !p->drag.active;
   if (id != p->ptrWin && p->byId(id) && !held && !p->active) {
     if (p->drag.icon)
-      if (auto* was = p->byId(p->ptrWin)) p->targets[was->id].dirty = true;
+      p->touch(p->byId(p->ptrWin));
     p->ptrWin = id;
     p->xwm.raise(p->byId(id)->xwin);  // X11 sends the pointer to whichever window is on top
   }
@@ -2211,13 +2314,14 @@ void Compositor::pointerButton(uint32_t b, bool down, uint32_t ms) {
   });
 }
 
-void Compositor::pointerAxis(double dx, double dy, uint32_t ms) {
+void Compositor::pointerAxis(double dx, double dy, int clicksX, int clicksY, uint32_t ms) {
   p->each(p->pointers, p->ptrFocus, [&](wl_resource* r) {
     bool v5 = wl_resource_get_version(r) >= 5;
     if (v5) wl_pointer_send_axis_source(r, WL_POINTER_AXIS_SOURCE_WHEEL);
-    for (auto [axis, v] : {std::pair{0u, dy}, std::pair{1u, dx}}) {
+    struct { uint32_t axis; double v; int clicks; } both[] = {{0, dy, clicksY}, {1, dx, clicksX}};
+    for (auto [axis, v, clicks] : both) {
       if (v == 0) continue;
-      if (v5 && int(v)) wl_pointer_send_axis_discrete(r, axis, int(v));
+      if (v5 && clicks) wl_pointer_send_axis_discrete(r, axis, clicks);
       wl_pointer_send_axis(r, ms, axis, wl_fixed_from_double(v * 15));
     }
     I::pframe(r);

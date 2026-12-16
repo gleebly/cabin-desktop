@@ -22,7 +22,7 @@ struct XWin {
   uint32_t transientFor = 0;
   pid_t pid = 0;
   std::string title, cls;
-  int minW = 0, minH = 0, maxW = 0, maxH = 0;
+  int maxW = 0, maxH = 0;
   int emuW = 0, emuH = 0;  // resolution the game switched to, which Xwayland upscales
 };
 
@@ -45,6 +45,7 @@ class Xwm {
   // Reserves a display and listens on it. Xwayland itself starts with the first
   // X11 client. The embedding program must reap child processes.
   bool init(wl_display*, int width, int height, XwmEvents, std::string* err);
+  void shutdown();  // give up the display and the connection; safe to call again
   std::string display() const;         // ":2"
   const std::string& authFile() const;  // for XAUTHORITY
 
