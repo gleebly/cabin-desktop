@@ -33,8 +33,8 @@ $(B)/%.o: app/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
 $(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/keeper.o $(B)/desktop.o $(B)/hostkeys.o $(B)/monitors.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/panel.o $(B)/bazaar.o $(B)/music.o $(CORE)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
-$(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/*.h | $(B)
-	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp -o $@
+$(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/keeper.cpp app/mesh.cpp app/*.h | $(B)
+	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp app/keeper.cpp app/mesh.cpp -o $@
 
 test: $(B)/test_logic
 	$(B)/test_logic

@@ -107,6 +107,7 @@ bool Scene::init(const Mesh& room, std::string* err) {
     return false;
   const char* names[] = {"pc", "pr", "pu", "look", "gain"};
   for (int i = 0; i < 5; ++i) uPic_[i] = glGetUniformLocation(pic_, names[i]);
+  uPic_[5] = glGetUniformLocation(pic_, "bend"), uPose_[0] = glGetUniformLocation(hull_, "pose"), uPose_[1] = glGetUniformLocation(mesh_, "pose");
   uDepthVp_ = glGetUniformLocation(depth_, "m");
   uBounce_[0] = glGetUniformLocation(bounce_, "count"), uBounce_[1] = glGetUniformLocation(bounce_, "round_"), uBounce_[2] = glGetUniformLocation(bounce_, "keep");
   uSoftStep_ = glGetUniformLocation(soft_, "step_"), uBlurStep_ = glGetUniformLocation(blur_, "step_");
@@ -305,7 +306,8 @@ void Scene::begin(const View& v) {
   // Depth first, then colour only where something is in front: the light is costly to work out.
   for (GLuint prog : {hull_, mesh_}) {
     bool color = prog == mesh_;
-    glUseProgram(prog), glColorMask(color, color, color, color), glDepthMask(!color);
+    static_assert(sizeof v.keeper == 16 * sizeof(float));
+    glUseProgram(prog), glUniform4fv(uPose_[color], 4, &v.keeper.yaw), glColorMask(color, color, color, color), glDepthMask(!color);
     for (auto* b : {&moving_, &room_})
       if (b->n) glBindVertexArray(b->vao), glDrawElements(GL_TRIANGLES, b->n, GL_UNSIGNED_INT, nullptr);
   }
@@ -314,15 +316,17 @@ void Scene::begin(const View& v) {
   glUseProgram(sky_), glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
-void Scene::picture(GLuint tex, V3 c, V3 r, V3 u, Look look, V3 gain) {
+void Scene::picture(GLuint tex, V3 c, V3 r, V3 u, Look look, V3 gain, float bend) {
   glUseProgram(pic_);
   glUniform3f(uPic_[0], c.x, c.y, c.z), glUniform3f(uPic_[1], r.x, r.y, r.z), glUniform3f(uPic_[2], u.x, u.y, u.z);
   glUniform1i(uPic_[3], look), glUniform3f(uPic_[4], gain.x, gain.y, gain.z);
+  const int pieces = bend ? 16 : 1;
+  glUniform2f(uPic_[5], bend, float(pieces));
   if (look == Screen) glDisable(GL_BLEND);
   else glEnable(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
   glDepthMask(look != Glass);  // contact shadows and reflections belong to what is behind it
   glBindTexture(GL_TEXTURE_2D, tex);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, pieces * 2 + 2);
   glDepthMask(GL_TRUE);
 }
 

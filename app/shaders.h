@@ -65,15 +65,31 @@ inline const char* kMeshVS = R"(
 layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec3 c; layout(location=3) in vec3 m;
 out vec3 wp,col; centroid out vec3 wn; out vec2 uv; flat out int mat;
 invariant gl_Position;  // drawn twice, first for depth alone
+uniform vec4 pose[4];  // KeeperPose
+vec3 rx(vec3 v,float a){float s=sin(a),o=cos(a);return vec3(v.x,v.y*o+v.z*s,v.z*o-v.y*s);}  // what hangs comes forward
+vec3 ry(vec3 v,float a){float s=sin(a),o=cos(a);return vec3(v.x*o+v.z*s,v.y,v.z*o-v.x*s);}
+vec3 rz(vec3 v,float a){float s=sin(a),o=cos(a);return vec3(v.x*o-v.y*s,v.x*s+v.y*o,v.z);}
+// The shopkeeper's joints. f tells how much a corner follows the head, m.z which part of an arm it is on, see keeper.cpp.
+void keeper(float f){
+  vec3 k=vec3(5.,.07,-2.65),q=p-k,u=n; float h=q.y,w=(min(f,.9)-.1)*1.25;
+  if(f>.95) q.y-=m.y*pose[0].w*.9;
+  if(w>.01){
+    vec3 c=vec3(0,1.47,-.02),a=pose[0].xyz*w; q=c+ry(rx(rz(q-c,a.z),-a.y),a.x); u=ry(rx(rz(u,a.z),-a.y),a.x);
+  }else if(m.z!=0.){
+    float s=sign(m.z); vec4 a=s<0.?pose[2]:pose[3]; vec3 c=vec3(.309*s,1.058,.002);
+    if(abs(m.z)>1.5) q=c+rx(q-c,a.w),u=rx(u,a.w);
+    c=vec3(.17*s,1.36,-.005); q=c+ry(rx(rz(q-c,-a.y*s),a.x),-a.z*s); u=ry(rx(rz(u,-a.y*s),a.x),-a.z*s); h=1.3;
+  }
+  float t=pose[1].y*smoothstep(.80,1.25,h); q=ry(q,t); u=ry(u,t);
+  q.x+=pose[1].x*smoothstep(.05,.95,h); q.y+=(.0025*pose[1].z+pose[1].w)*smoothstep(1.,1.35,h)*(1.-w); q.y+=.0025*pose[1].z*w; q.z+=.0035*pose[1].z*smoothstep(.95,1.2,h);
+  wp=k+q; wn=u;
+}
 void main(){
   wp=p;wn=n;col=c;mat=int(m.x);uv=m.yz;
   float f=fract(m.x);
-  if(f>.05){  // the shopkeeper breathes, blinks, and looks at who is there. f tells how much a corner follows the head, see keeper.cpp
-    vec3 k=vec3(5.,0.,-2.675),d=eye.xyz-k; float b=sin(misc.x*1.5),y=p.y-.07;
-    if(f>.95){float t=mod(misc.x,4.7),u=mod(misc.x,13.1),shut=max(1.-smoothstep(.04,.11,abs(t-.2)),1.-smoothstep(.04,.11,abs(u-.5))); wp.y-=m.y*shut*.9; f=.9;}
-    wp.z+=.0035*b*smoothstep(.95,1.2,y); wp.y+=.0025*b*smoothstep(1.0,1.35,y);
-    float near=1.-smoothstep(4.5,6.5,length(d)),a=clamp(atan(d.x,d.z),-.85,.85)*near+.05*sin(misc.x*.37)+(1.-near)*.35*sin(misc.x*.21);
-    a*=(f-.1)*1.25; float s=sin(a),o=cos(a); vec3 q=wp-k; wp=k+vec3(q.x*o+q.z*s,q.y,-q.x*s+q.z*o); wn=vec3(n.x*o+n.z*s,n.y,-n.x*s+n.z*o);
+  if(f>.02){
+    if(f<.04){float a=misc.x*6.,s=sin(a),o=cos(a); wp.xy+=vec2(m.y*o-m.z*s,m.y*s+m.z*o)-m.yz; wn.xy=mat2(o,s,-s,o)*n.xy;}  // a fan in the computer, m.yz from its axle
+    else keeper(f);
   }
   if((mat==6||mat==8)&&p.z<-4.3&&abs(p.x)<15.&&p.z>-18.){  // a light breeze in the garden
     float k=clamp(p.y+.36,0.,1.5); wp.xz+=vec2(sin(misc.x*1.3+p.x*1.7+p.z),cos(misc.x*1.1+p.z*1.5))*.018*k*k;}
@@ -211,6 +227,11 @@ void main(){
     c=vec3(.235,.122,.062)*mix(.78,1.18,id)*mix(1.,mix(.74,1.1,g),.35+.65*near)*mix(.35,1.,smoothstep(0.,.07,s)); n=normalize(gn+vec3(0,-.16,0)); rough=.8; f0=.03;
   }else {float near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.); float t=fbm((abs(gn.y)>.5?wp.xz:abs(gn.x)>.5?wp.zy:wp.xy)*38.); n=tilt(gn,t*.0016*near,1.); rough=.9;}
   vec3 x=shade(wp,n,gn,c,rough,f0,through);
+  vec3 pc=wp-vec3(4.28,1.04,3.80);
+  if(all(lessThan(abs(pc),vec3(.1165,.245,.258)))){  // the computer is lit from within: a strip in its roof and the rings of its fans
+    vec2 l=vec2(.09,.235)-pc.xy; float r=dot(l,l)+.004,k=max(dot(n.xy,l/sqrt(r)),0.); float w=max(-n.z,0.)*smoothstep(.1,-.25,pc.z);
+    x+=c*(vec3(.80,1.,.90)*(.10+k)*.030/(r+.035)+vec3(.10,.9,.45)*(.06+w*.5));
+  }
   if(!inside(wp)){float k=1.-exp(-max(dist-14.,0.)*.007); x=mix(x,skyBase(normalize(vec3(wp.x-eye.x,1.5,wp.z-eye.z))),k*.7); x*=tvSize.z;}
   o=vec4(min(x,vec3(9)),1);  // brighter specks would survive edge smoothing as dots
 })";
@@ -239,14 +260,18 @@ void main(){
 })";
 
 inline const char* kPicVS = R"(
-uniform vec3 pc,pr,pu; out vec2 uv; out vec3 wp,wn;
-void main(){vec2 q=vec2(gl_VertexID&1,(gl_VertexID>>1)&1);uv=vec2(q.x,1.-q.y);wp=pc+pr*(q.x*2.-1.)+pu*(q.y*2.-1.);wn=normalize(cross(pr,pu));gl_Position=vp*vec4(wp,1);})";
+uniform vec3 pc,pr,pu; uniform vec2 bend; out vec2 uv; out vec3 wp,wn;  // bend: half the angle of a curved screen, and its pieces
+void main(){
+  vec2 q=vec2(float(gl_VertexID>>1)/bend.y,gl_VertexID&1); uv=vec2(q.x,1.-q.y); q=q*2.-1.; wn=normalize(cross(pr,pu)); wp=pc+pu*q.y;
+  if(bend.x==0.) wp+=pr*q.x; else {float a=q.x*bend.x; vec3 r=pr/bend.x; wp+=r*sin(a)+wn*length(r)*(1.-cos(a)); wn=wn*cos(a)-normalize(pr)*sin(a);}
+  gl_Position=vp*vec4(wp,1);
+})";
 inline const char* kPicFS = R"(
 uniform sampler2D t; uniform int look; uniform vec3 gain; in vec2 uv; in vec3 wp,wn; layout(location=0) out vec4 o;
 void main(){
   if(look==3){  // a sheet of glass: a hint of grey, and the room or the sky mirrored in it, most at a slant
     vec3 v=normalize(eye.xyz-wp),n=dot(wn,v)<0.?-wn:wn,r=reflect(-v,n); float f=min(.07+.93*pow(1.-max(dot(n,v),0.),5.),.85);
-    vec3 c=n.z>0.?around(indoors(wp+r*2.),r):skyBase(normalize(vec3(r.x,abs(r.y)+.02,r.z)))*tvSize.z;
+    vec3 c=n.z>0.||abs(n.x)>.5?around(indoors(wp+r*2.),r):skyBase(normalize(vec3(r.x,abs(r.y)+.02,r.z)))*tvSize.z;
     o=vec4(c*f,f+.04); return;
   }
   vec4 x=texture(t,uv);

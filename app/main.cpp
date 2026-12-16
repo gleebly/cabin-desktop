@@ -214,6 +214,7 @@ class Cabin {
   Leave leaving = Leave::None, refused = Leave::None, after = Leave::None;
   double leaveBy = 0;
   Renderer::Tex clock, graph, facts;
+  KeeperIdle idler;
   Scene scene;
   Mesh moving;
   size_t movingKey = 0;
@@ -1562,7 +1563,8 @@ class Cabin {
     GLuint tv = tvPicture().id;
     float k = std::tan(fov / 2) * 2 / float(h), cx = float(w) / 2, cy = float(h) / 2;
     scene.begin({c, a.w, a.h, (float(a.x) - cx) * k, (float(a.x + a.w) - cx) * k, (cy - float(a.y + a.h)) * k, (cy - float(a.y)) * k,
-                 tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600)), wide});
+                 tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600)), wide, idler.at(now(), body.pos)});
+    if (idler.busy() && dot(c.forward(), kKeeper - c.pos) > 0 && std::hypot(c.pos.x - kKeeper.x, c.pos.z - kKeeper.z) < 5) live();
     scene.picture(tv, kTv + V3{0, 0, kTvOut}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0}, Scene::Screen);
     drawPictures();
     scene.end();
@@ -1739,7 +1741,8 @@ class Cabin {
   // Everything with a texture: covers, lettering, screens.
   void drawPictures() {
     scene.picture(clock.id, {-4.2f, 2.58f, kZ0 + .047f}, {.35f, 0, 0}, {0, .175f, 0}, Scene::Glow, V3{1, 1, 1} * .9f);
-    for (int i = 0; i < 3; ++i) scene.picture((i == 0 ? graph : i == 1 ? panel : facts).id, {6.181f, 1.2f, .85f + float(i) * 1.05f}, {0, 0, .465f}, {0, .268f, 0}, Scene::Glow, V3{1, 1, 1} * 1.1f);
+    auto place = [](int i) { Screen s = screenAt(i); return s.mid + cross(s.right, {0, 1, 0}) * .002f + V3{0, .005f, 0}; };
+    for (int i = 0; i < 3; ++i) scene.picture((i == 0 ? graph : i == 1 ? panel : facts).id, place(i), screenAt(i).right * (kScreenW / 2 - .012f), {0, kScreenH / 2 - .017f, 0}, Scene::Glow, V3{1, 1, 1} * 1.1f, (kScreenW / 2 - .012f) / kScreenBend);
     scene.picture(graph.id, {kX1 - .058f, 2.1f, 2.1f}, {0, 0, .77f}, {0, .432f, 0}, Scene::Glow);
     auto letters = [&](const std::string& s, V3 c, float hh, V3 gain) {
       auto t = r.text(s, 96);
@@ -1807,6 +1810,7 @@ class Cabin {
     }
     V3 still = leafAt(1) - V3{.04f, 0, .065f}, leaf = leafAt(smooth(0, 1, slid));
     if (bool out = body.pos.z < kPatio.z; out) std::swap(still, leaf);  // the farther one first
+    scene.picture(clock.id, kComputer + V3{.1265f, .285f, 0}, {0, 0, -.250f}, {0, .232f, 0}, Scene::Glass);
     for (V3 c : {still, leaf}) scene.picture(clock.id, c + V3{0, .02f, 0}, {kLeafW / 2 - .06f, 0, 0}, {0, kLeafH / 2 - .06f, 0}, Scene::Glass);
   }
 

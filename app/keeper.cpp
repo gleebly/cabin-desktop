@@ -22,6 +22,7 @@ struct Facets {
   Mesh& m;
   V3 in{};             // the point inside
   float head = 0;      // 1: follows when the head turns
+  float arm = 0;       // 1 and 2: upper and lower arm, below zero on the right; they move at the joints
   float vary = .07f;   // how far the shades differ
   Material mat = kFacet;
 
@@ -31,7 +32,7 @@ struct Facets {
     if (dot(n, mid - in) < 0) std::swap(b, c), n = n * -1;
     n = unit(n);
     col = toLinear(col * (1 + (hash(mid) * 2 - 1) * vary));
-    for (V3 p : {a, b, c}) m.i.push_back(uint32_t(m.v.size())), m.v.push_back(m.placed({p + V3{0, kBoard, 0}, n, col, float(mat) + .1f + .8f * head, 0, 0}));
+    for (V3 p : {a, b, c}) m.i.push_back(uint32_t(m.v.size())), m.v.push_back(m.placed({p + V3{0, kBoard, 0}, n, col, float(mat) + .1f + .8f * head, 0, arm}));
   }
   void quad(V3 a, V3 b, V3 c, V3 d, V3 col) { tri(a, b, c, col), tri(a, c, d, col); }
   void fan(const Line& p, V3 col) { for (size_t k = 1; k + 1 < p.size(); ++k) tri(p[0], p[k], p[k + 1], col); }
@@ -243,9 +244,11 @@ void clothes(Facets& f) {
     // Sleeve, its turned-up end, arm and hand
     f.vary = .07f;
     auto limb = [&](std::vector<Facets::Ring> r, int sides, V3 col, float turn = .5f) { for (auto& q : r) q.c.x *= s; f.limb(r, sides, col, turn); };
+    f.arm = s;
     limb({{{.150f, 1.378f, -.005f}, .040f, .055f}, {{.200f, 1.335f, -.005f}, .074f, .078f}, {{.248f, 1.225f, -.003f}, .072f, .076f}, {{.290f, 1.110f, .000f}, .062f, .068f}}, 8, kShirtTone);
     limb({{{.282f, 1.134f, .000f}, .071f, .076f}, {{.285f, 1.126f, .000f}, .078f, .082f}, {{.309f, 1.058f, .002f}, .079f, .083f}, {{.312f, 1.050f, .002f}, .070f, .074f}}, 8, kShirtTone * 1.03f);
-    f.vary = .05f;
+    f.vary = .05f, f.arm = 2 * s;
+    limb({{{.297f, 1.100f, .002f}, .034f, .036f}, {{.305f, 1.070f, .002f}, .054f, .057f}, {{.312f, 1.046f, .002f}, .055f, .058f}}, 7, kSkinTone);  // elbow
     limb({{{.305f, 1.070f, .002f}, .052f, .055f}, {{.326f, 1.000f, .004f}, .057f, .058f}, {{.358f, .910f, .012f}, .044f, .047f}, {{.378f, .848f, .018f}, .031f, .037f}}, 7, kSkinTone);
     limb({{{.376f, .852f, .018f}, .031f, .037f}, {{.394f, .800f, .024f}, .029f, .050f}, {{.404f, .742f, .026f}, .021f, .050f}}, 6, kSkinTone, 0);
     for (int k = 0; k < 4; ++k) {
@@ -253,6 +256,7 @@ void clothes(Facets& f) {
       limb({{{.404f, .752f, z}, .0135f, .0135f}, {{.402f, .752f - .060f * l, z + .001f}, .0130f, .0125f}, {{.376f, .752f - .108f * l, z + .002f}, .0105f, .0105f}}, 5, kSkinTone);
     }
     limb({{{.388f, .815f, .050f}, .018f, .020f}, {{.364f, .765f, .078f}, .0160f, .0160f}, {{.344f, .722f, .080f}, .0115f, .0115f}}, 5, kSkinTone);
+    f.arm = 0;
     // Legs and boots
     limb({{{.092f, .930f, -.015f}, .088f, .095f}, {{.102f, .700f, .000f}, .090f, .105f}, {{.108f, .500f, .012f}, .078f, .085f}, {{.110f, .330f, .000f}, .090f, .098f}, {{.110f, .265f, .000f}, .066f, .075f}}, 8, kTrousers);
     limb({{{.110f, .290f, .000f}, .074f, .080f}, {{.110f, .235f, .000f}, .076f, .082f}}, 8, kBootTone * 1.12f);
@@ -384,6 +388,64 @@ void keeper(Mesh& m) {
     if (y < .856f && y > .80f) shade = .82f + .18f * smooth(.856f, .80f, y);
     m.v[k].c = m.v[k].c * shade;
   }
+}
+
+float KeeperIdle::any(float lo, float hi) {
+  seed_ = seed_ * 1664525u + 1013904223u;
+  return lo + (hi - lo) * float(seed_ >> 8) / 16777216.f;
+}
+
+void KeeperIdle::start(What w, double t) {
+  what_ = last_ = w, since_ = t, leftHand_ = w == Belt && any(0, 1) < .5f;
+  length_ = w == Wave ? 2.6f : w == Beard ? 4.2f : w == Cap ? 2.4f : w == Belt ? any(6, 10) : 3.2f;
+}
+
+const KeeperPose& KeeperIdle::at(double t, V3 visitor) {
+  float dt = std::clamp(float(t - now_), 0.f, .1f), s = float(std::fmod(t, 3600));
+  now_ = t;
+  V3 d = visitor - kKeeper;
+  float away = std::hypot(d.x, d.z);
+  bool here = away < 5.2f && d.z > -.5f;
+  // Who comes up to the counter gets a wave
+  if (away > 4.6f) known_ = false;
+  if (!known_ && away < 3.4f && here) known_ = greet_ = true, length_ = std::min(length_, float(t - since_) + .6f);  // what is under way ends first
+  if (what_ != Rest && t - since_ > length_) what_ = Rest, next_ = t + any(3.5f, 9);
+  if (greet_ && what_ == Rest) greet_ = false, start(Wave, t);
+  if (what_ == Rest && t > next_) {
+    What w = What(int(any(float(Beard), float(What_) - .001f)));
+    start(w == last_ ? (w == Neck ? Beard : What(w + 1)) : w, t);
+  }
+  float in = float(t - since_), on = what_ == Rest ? 0 : smooth(0, .55f, in) * (1 - smooth(length_ - .6f, length_, in));
+
+  // Head: at the visitor, or around the shop, never in one jump
+  if (t > glance_) glance_ = t + any(2.2f, 5.5f), lookYaw_ = any(-.75f, .75f), lookPitch_ = any(-.05f, .22f);
+  bool aside = here && what_ == Rest && std::fmod(t, 17) > 15.2;  // a look at the shelves in between
+  float yaw = here && !aside ? std::clamp(std::atan2(d.x, d.z), -.95f, .95f) : lookYaw_, pitch = here && !aside ? std::clamp(-std::atan2(visitor.y - 1.68f, std::max(away, .5f)), -.30f, .30f) : lookPitch_;
+  float follow = 1 - std::exp(-dt * 5);
+  KeeperPose& p = pose_;
+  static constexpr float kNod = 2.2f;
+  p.yaw += (yaw - p.yaw) * follow;
+  p.pitch += (pitch + (what_ == Wave ? .16f * smooth(.5f, .75f, in) * (1 - smooth(.85f, 1.2f, in)) : what_ == Cap ? .12f * on : 0) - p.pitch) * (1 - std::exp(-dt * 9));
+  p.roll = .030f * std::sin(s * .53f) + .022f * std::sin(s * .31f + 1) + (what_ == Neck ? .30f * on * std::sin(in * kNod) : what_ == Beard ? .07f * on : what_ == Wave ? -.05f * on : 0);
+  if (t > blink_ + .22) blink_ = t + any(1.8f, 5.5f);
+  p.shut = std::max(0.f, 1 - std::fabs(float(t - blink_) - .10f) / .10f);
+
+  // Body: weight from one foot to the other
+  p.sway = .016f * std::sin(s * .42f) + .006f * std::sin(s * .97f + 2);
+  p.twist = .055f * std::sin(s * .29f + .6f) + .16f * p.yaw;
+  p.breath = std::sin(s * 1.5f);
+  p.lift = what_ == Neck ? .012f * on * (1 - std::cos(in * kNod * 2)) : 0;
+
+  // Arms: they hang and swing a little, until one has something to do
+  using Arm = KeeperPose::Arm;
+  Arm r{.05f + .035f * std::sin(s * .61f), .07f + .015f * p.breath, .10f, .20f + .05f * std::sin(s * .47f + 1)}, l{.04f + .035f * std::sin(s * .57f + 2), .07f + .015f * p.breath, .10f, .22f + .05f * std::sin(s * .52f)};
+  auto blend = [](Arm& a, Arm b, float k) { a = {mix(a.raise, b.raise, k), mix(a.close, b.close, k), mix(a.inward, b.inward, k), mix(a.bend, b.bend, k)}; };
+  if (what_ == Wave) { float w = std::sin(in * 9.5f) * smooth(.35f, .7f, in); blend(r, {1.20f, -.45f + .10f * w, .30f + .26f * w, 2.10f}, on); }
+  if (what_ == Beard) { float w = std::sin(in * 4.2f); blend(r, {.10f + .05f * w, -.38f, 1.22f, 2.40f - .07f * w}, on); }
+  if (what_ == Cap) { float w = smooth(.7f, 1.0f, in) * (1 - smooth(1.1f, 1.5f, in)); blend(r, {.74f + .05f * w, -.79f, 1.12f, 2.20f}, on); }
+  if (what_ == Belt) blend(leftHand_ ? l : r, {-.38f, .30f, .44f, 1.55f}, on);
+  p.right = r, p.left = l;
+  return p;
 }
 
 }  // namespace cabin

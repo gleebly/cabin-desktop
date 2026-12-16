@@ -30,7 +30,12 @@ void patioLeaf(Mesh& m, V3 middle);
 constexpr V3 kPlatter{1.21f, .627f, kZ1 - .25f};
 constexpr int kRecords = 10;
 constexpr float kSleeve = .30f;
-V3 recordAt(int i);  // middle of a sleeve
+V3 recordAt(int i);
+// The workbench has three curved screens on one circle around the seat: 0 left, 1 middle, 2 right.
+constexpr float kScreenBend = 2.0f, kScreenW = .96f, kScreenH = .56f;  // radius, size
+struct Screen { V3 mid, right; float yaw; };
+Screen screenAt(int i);
+constexpr V3 kComputer{4.28f, .765f, 3.80f};  // its foot; .25 wide, .53 high and deep  // middle of a sleeve
 
 struct Lamp {
   V3 pos, dir, color;  // linear, at one metre

@@ -1,6 +1,7 @@
 #include <cstdio>
 
 #include "desktop.h"
+#include "keeper.h"
 #include "link.h"
 #include "modes.h"
 #include "search.h"
@@ -143,6 +144,23 @@ int main() {
     CHECK(youtubeLink("music.youtube.com/playlist?list=OLAK5uy").list == "OLAK5uy" && youtubeLink("https://www.youtube.com/@somebody"));
     for (const char* s : {"", "lofi beats", "youtube", "https://www.youtube.com/", "https://www.youtube.com/feed/subscriptions", "https://youtu.be/short", "https://evil.example/watch?v=aqz-KE-bpKQ", "https://youtube.com.evil.example/watch?v=aqz-KE-bpKQ",
                           "--exec=x youtu.be/aqz-KE-bpKQ", "file:///youtu.be/aqz-KE-bpKQ"}) CHECK(!youtubeLink(s));
+  }
+
+  {  // the shopkeeper: waves at who walks up, has something to do now and then, and never jumps
+    KeeperIdle k;
+    KeeperPose was = k.at(100, {0, 1.65f, 0});
+    float most = 0, waved = 0;
+    int gestures = 0;
+    bool busy = false;
+    for (int i = 1; i < 60 * 600; ++i) {
+      double t = 100 + i / 60.;
+      bool near = i / 300 % 4 == 1;  // comes for five seconds out of twenty, also in the middle of a gesture
+      const KeeperPose& p = k.at(t, near ? V3{4.8f, 1.65f, -1} : V3{-1, 1.65f, 1});
+      for (int j = 0; j < 16; ++j) if (j != 3) most = std::max(most, std::fabs((&p.yaw)[j] - (&was.yaw)[j]));  // 3: blinking is quick
+      if (near && i % 300 > 100 && i % 300 < 140) waved = std::max(waved, p.right.raise);
+      gestures += k.busy() && !busy, busy = k.busy(), was = p;
+    }
+    CHECK(most < .14f && waved > 1 && gestures > 60);
   }
 
   std::printf("%d checks, %d failed\n", checks, fails);

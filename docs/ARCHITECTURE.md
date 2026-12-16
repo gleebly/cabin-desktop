@@ -66,8 +66,14 @@ cloth and grass are computed in the shader, so there are no textures to install.
 
 `keeper.cpp` builds the shopkeeper: some 3000 flat facets, each a slightly different
 shade. The fraction of a corner's material number tells the vertex shader how much
-that corner follows the head (.1 not at all, .9 fully, .97 an eye that blinks), so
-breathing, looking around and blinking cost no new geometry.
+that corner follows the head (.1 not at all, .9 fully, .97 an eye that blinks), and
+its `v` which part of an arm it belongs to (1 upper, 2 lower, negative on the right).
+`KeeperIdle` decides each frame what to do (wave, stroke the beard, set the cap right,
+...) and hands the angles of the joints to the shader as a `KeeperPose`, so moving
+costs no new geometry. The fans of the computer turn the same way, marked with .03.
+
+The three screens of the workbench lie on one circle (`screenAt` in `room.cpp`), and
+`Scene::picture` can bend a picture to fit them.
 
 - **Sun, moon and lamps** cast shadows from shadow maps, drawn again only when
   something moves or a minute has passed.

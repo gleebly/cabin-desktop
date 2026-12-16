@@ -415,42 +415,207 @@ void bazaar(Mesh& m) {
   m.at(kKeeper), keeper(m), m.at({});
 }
 
+void monitor(Mesh& m, const Screen& at, bool camera) {
+  auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kSatin, float r = .004f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
+  m.at({at.mid.x, 0, at.mid.z}, at.yaw);
+  // The panel, bent around the seat
+  constexpr int N = 16;
+  const float half = kScreenW / 2 / kScreenBend, y0 = at.mid.y - kScreenH / 2, y1 = at.mid.y + kScreenH / 2, deep = .020f;
+  auto on = [&](float a, float y, float back) { return V3{std::sin(a) * (kScreenBend + back), y, kScreenBend - std::cos(a) * (kScreenBend + back)}; };
+  auto quad = [&](V3 a, V3 c, V3 d, V3 e, V3 na, V3 nc, V3 col, Material k) {  // a, e on the left with normal na
+    Vtx q[4] = {{a, na, toLinear(col), float(k), a.x, a.y}, {c, nc, toLinear(col), float(k), c.x, c.y}, {d, nc, toLinear(col), float(k), d.x, d.y}, {e, na, toLinear(col), float(k), e.x, e.y}};
+    for (int t : {0, 1, 2, 0, 2, 3}) m.i.push_back(uint32_t(m.v.size())), m.v.push_back(m.placed(q[t]));
+  };
+  V3 shell{.115f, .115f, .125f};
+  for (int k = 0; k < N; ++k) {
+    float a = mix(-half, half, float(k) / N), c = mix(-half, half, float(k + 1) / N);
+    V3 na{-std::sin(a), 0, std::cos(a)}, nc{-std::sin(c), 0, std::cos(c)};
+    quad(on(a, y0, 0), on(c, y0, 0), on(c, y1, 0), on(a, y1, 0), na, nc, kBlack, kSatin);
+    quad(on(a, y0, deep), on(c, y0, deep), on(c, y1, deep), on(a, y1, deep), na * -1, nc * -1, shell, kSatin);
+    quad(on(a, y1, 0), on(c, y1, 0), on(c, y1, deep), on(a, y1, deep), {0, 1, 0}, {0, 1, 0}, shell, kSatin), quad(on(a, y0, 0), on(c, y0, 0), on(c, y0, deep), on(a, y0, deep), {0, -1, 0}, {0, -1, 0}, shell, kSatin);
+    quad(on(a, y0 + .002f, -.003f), on(c, y0 + .002f, -.003f), on(c, y0 + .016f, -.003f), on(a, y0 + .016f, -.003f), na, nc, {.17f, .17f, .18f}, kSatin);  // strip along the bottom
+  }
+  for (float s : {-1.f, 1.f}) { V3 n{s * std::cos(half), 0, std::sin(half)}; quad(on(s * half, y0, 0), on(s * half, y0, deep), on(s * half, y1, deep), on(s * half, y1, 0), n, n, shell, kSatin); }
+  V3 led = on(half * .93f, y0 + .009f, -.005f);
+  b(led.x, led.y, led.z, .010f, .003f, .002f, kGreen, kGlow, 0);
+  // Behind: the housing with its vents and a ring of light, then the arm and the foot
+  float y = at.mid.y;
+  b(0, y - .01f, -.040f, .40f, .30f, .050f, shell, kSatin, .018f);
+  for (int k = 0; k < 9; ++k) for (float s : {-1.f, 1.f}) b(s * .135f, y + .085f - float(k) * .018f, -.066f, .085f, .006f, .003f, {.04f, .04f, .045f}, kSatin, 0);
+  for (int k = 0; k < 24; ++k) { float a = float(k) * .2618f, c = a + .2618f; m.tube({std::cos(a) * .066f, y - .01f + std::sin(a) * .066f, -.067f}, {std::cos(c) * .066f, y - .01f + std::sin(c) * .066f, -.067f}, .0035f, .0035f, kGreen, kGlow, 6); }
+  m.tube({0, y - .01f, -.060f}, {0, y - .01f, -.098f}, .034f, .030f, kIron, kSatin, 20);
+  b(0, .955f, -.112f, .052f, .400f, .026f, kIron, kSatin, .008f), b(0, .868f, -.0975f, .020f, .050f, .004f, {.05f, .05f, .05f}, kSatin, .002f);  // with a hole for the cables
+  b(0, .771f, -.060f, .26f, .010f, .20f, kIron, kSatin, .004f), b(0, .777f, -.112f, .075f, .012f, .050f, kIron, kSatin, .005f);
+  for (float s : {-1.f, 1.f}) m.tube({s * .012f, y - .13f, -.066f}, {s * .012f, .86f, -.130f}, .0035f, .0035f, {.06f, .06f, .065f}, kSatin, 6), m.tube({s * .012f, .86f, -.130f}, {s * .020f, .772f, -.185f}, .0035f, .0035f, {.06f, .06f, .065f}, kSatin, 6);
+  if (camera) {
+    b(0, y1 + .016f, -.006f, .092f, .028f, .024f, {.09f, .09f, .10f}, kSatin, .010f), b(0, y1 + .001f, -.014f, .050f, .010f, .034f, {.09f, .09f, .10f}, kSatin, .003f);
+    m.tube({0, y1 + .016f, .004f}, {0, y1 + .016f, .0085f}, .0085f, .0080f, {.03f, .03f, .05f}, kGloss, 20), b(.026f, y1 + .016f, .0065f, .004f, .004f, .002f, kGreen, kGlow, 0);
+  }
+  m.at({});
+}
+
+void keyboard(Mesh& m, V3 at, float yaw) {  // its back row away from the seat
+  auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kSatin, float r = .002f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
+  m.at(at, yaw);
+  constexpr float U = .0205f;  // one key
+  const float x0 = -9.4f * U, z0 = -.0600f;
+  b(0, .010f, 0, 19.4f * U, .016f, .152f, {.115f, .115f, .125f}, kSatin, .005f), b(0, .0185f, 0, 18.9f * U, .002f, .142f, {.035f, .20f, .115f}, kGlow, 0);  // light between the keys
+  b(0, .006f, .0765f, 19.0f * U, .004f, .002f, kGreen, kGlow, 0);
+  V3 dark{.235f, .235f, .255f}, grey{.33f, .33f, .35f}, mint{.20f, .62f, .42f};
+  auto key = [&](float x, float z, float w, V3 c) { b(x0 + (x + w / 2) * U, .0235f, z, w * U - .0026f, .0095f, U - .0030f, c, kPaint, .0022f); };
+  struct Row { float z; std::initializer_list<float> keys; };
+  const Row rows[] = {{0, {1, -1, 1, 1, 1, 1, -.5f, 1, 1, 1, 1, -.5f, 1, 1, 1, 1}}, {1.25f, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2}}, {2.25f, {1.5f, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1.5f}},
+                      {3.25f, {1.75f, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2.25f}}, {4.25f, {2.25f, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2.75f}}, {5.25f, {1.25f, 1.25f, 1.25f, 6.25f, 1.25f, 1.25f, 1.25f, 1.25f}}};
+  for (auto& r : rows) {
+    float x = 0;
+    for (float w : r.keys) {
+      if (w > 0) key(x, z0 + r.z * U, w, x == 0 && r.z == 0 ? mint : w > 2 && w < 2.5f && r.z > 3 && r.z < 4 ? mint : w == 1 || w > 6 ? dark : grey);
+      x += std::fabs(w);
+    }
+  }
+  for (float r : {0.f, 1.25f, 2.25f}) for (int k = 0; k < 3; ++k) key(15.5f + float(k), z0 + r * U, 1, grey);
+  key(16.5f, z0 + 4.25f * U, 1, grey);
+  for (int k = 0; k < 3; ++k) key(15.5f + float(k), z0 + 5.25f * U, 1, grey);
+  m.at({});
+}
+
+void mouse(Mesh& m, V3 at, float yaw) {
+  m.at(at, yaw);
+  V3 c{.150f, .150f, .165f};
+  m.ball({0, .012f, 0}, {.0310f, .0260f, .0560f}, c, kSatin, 24), m.ball({0, .008f, .012f}, {.0335f, .0190f, .0420f}, c * .8f, kSatin, 24);
+  m.box({0, .0345f, -.0290f}, {.0016f, .0030f, .0340f}, {.03f, .03f, .035f}, kSatin, 0), m.tube({-.0035f, .0295f, -.0300f}, {.0035f, .0295f, -.0300f}, .0070f, .0070f, {.06f, .06f, .065f}, kSatin, 16), m.tube({-.0012f, .0295f, -.0300f}, {.0012f, .0295f, -.0300f}, .0074f, .0074f, kGreen, kGlow, 16);
+  for (float z : {-.004f, .016f}) m.box({-.0318f, .0180f, z}, {.0030f, .0060f, .0150f}, {.30f, .30f, .32f}, kSatin, .0012f);
+  m.ball({0, .0372f, .020f}, {.0060f, .0020f, .0060f}, kGreen, kGlow, 12);
+  m.at({});
+}
+
+// A computer case with a glass side. at: the middle of its foot; its front looks along -z.
+void computer(Mesh& m, V3 at) {
+  auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kSatin, float r = .003f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
+  auto ring = [&](V3 c, float r, float thick, V3 col, Material k, bool flat, int n = 32) {  // flat: lies, else it faces along z
+    auto p = [&](int j) { float a = float(j) * 6.2831853f / float(n); return c + (flat ? V3{std::cos(a) * r, 0, std::sin(a) * r} : V3{std::cos(a) * r, std::sin(a) * r, 0}); };
+    for (int j = 0; j < n; ++j) m.tube(p(j), p(j + 1), thick, thick, col, k, 6);
+  };
+  auto cable = [&](std::initializer_list<V3> path, float r, V3 col) {
+    const V3* was = nullptr;
+    for (const V3& p : path) { if (was) m.tube(*was, p, r, r, col, kFabric, 7); m.ball(p, {r, r, r}, col, kFabric, 8), was = &p; }
+  };
+  m.at(at);
+  const V3 shell{.105f, .105f, .115f}, dark{.050f, .050f, .055f}, metal{.66f, .67f, .70f}, board{.130f, .210f, .185f}, light = kGreen;
+  constexpr float W = .125f, H = .52f, D = .265f;  // half the width, the height, half the depth
+  // Frame: floor, roof with a vent, the closed side, corner posts, feet
+  for (float x : {-.09f, .09f}) for (float z : {-.21f, .21f}) m.tube({x, 0, z}, {x, .022f, z}, .020f, .017f, dark, kSatin, 16);
+  b(0, .030f, 0, 2 * W, .018f, 2 * D, shell, kSatin, .006f), b(0, H, 0, 2 * W, .018f, 2 * D, shell, kSatin, .006f), b(-W + .004f, H / 2 + .01f, 0, .008f, H - .02f, 2 * D, shell, kSatin, .002f);
+  for (float x : {-W + .009f, W - .009f}) for (float z : {-D + .009f, D - .009f}) b(x, H / 2 + .015f, z, .018f, H - .02f, .018f, shell, kSatin, .004f);
+  for (int k = 0; k < 17; ++k) b(0, H + .0095f, -.130f + float(k) * .0210f, .170f, .002f, .010f, dark, kSatin, 0);
+  for (int k = 0; k < 4; ++k) b(-.045f + float(k) * .026f, H + .0100f, -.232f, k ? .015f : .012f, .003f, k ? .007f : .012f, k ? dark : V3{.30f, .85f, .55f}, k ? kSatin : kGlow, k ? .001f : 0);  // power button and sockets
+  // Fans. The blades turn in the shader: they carry the distance from their axle.
+  auto fan = [&](float x, float y, float z, float r, float ahead) {
+    b(x, y, z, 2.12f * r, .010f, .024f, dark, kSatin, .002f);
+    for (float s : {-1.f, 1.f}) b(x + s * r * 1.03f, y, z, .006f, 2.12f * r, .024f, dark, kSatin, .002f), b(x, y + s * r * 1.03f, z, 2.12f * r, .006f, .024f, dark, kSatin, .002f);
+    b(x, y, z + .009f * -ahead, .008f, 2.0f * r, .003f, dark, kSatin, 0);
+    ring({x, y, z + ahead * .0125f}, r * .955f, .0040f, light, kGlow, false);
+    size_t first = m.v.size();
+    for (int k = 0; k < 9; ++k) {
+      float a = float(k) * .69813f;
+      V3 c{x, y, z}, d{std::cos(a), std::sin(a), 0}, s{-d.y, d.x, 0}, t = unit(s + V3{0, 0, .75f}), n = unit(cross(d, t));
+      V3 p0 = c + d * (r * .26f) - t * (r * .12f), p1 = c + d * (r * .26f) + t * (r * .12f), p2 = c + d * (r * .86f) + t * (r * .30f) + s * (r * .10f), p3 = c + d * (r * .90f) - t * (r * .16f) + s * (r * .10f);
+      V3 col{.40f, .55f, .50f};
+      m.tri(p0, p1, p2, n, col, kSatin), m.tri(p0, p2, p3, n, col, kSatin);
+    }
+    for (size_t k = first; k < m.v.size(); ++k) m.v[k].mat += .03f, m.v[k].u = m.v[k].p.x - at.x - x, m.v[k].v = m.v[k].p.y - at.y - y;
+    m.tube({x, y, z - .010f}, {x, y, z + .010f}, r * .27f, r * .27f, dark, kSatin, 20), m.ball({x, y, z + ahead * .011f}, {r * .10f, r * .10f, .002f}, light, kGlow, 12);
+  };
+  for (float y : {.125f, .275f, .425f}) fan(0, y, -D + .022f, .070f, -1);  // three at the front
+  for (float s : {-1.f, 1.f}) {
+    b(s * .0955f, .275f, -D + .016f, .038f, .452f, .006f, shell * 1.25f, kSatin, .001f);
+    for (int k = 0; k < 21; ++k) b(s * .0955f, .075f + float(k) * .020f, -D + .0125f, .020f, .007f, .002f, dark, kSatin, 0);
+  }
+  fan(-.012f, .405f, D - .020f, .055f, -1);                                  // and one at the back
+  // Power supply under its cover, with a lit name plate
+  b(-.004f, .085f, .030f, .232f, .092f, .455f, {.200f, .200f, .215f}, kSatin, .004f), b(W - .0065f, .085f, .12f, .002f, .040f, .120f, {.12f, .12f, .13f}, kSatin, 0);
+  for (int k = 0; k < 3; ++k) b(W - .0052f, .085f, .085f + float(k) * .034f, .0012f, .010f - float(k) * .002f, .020f, light, kGlow, 0);
+  for (int k = 0; k < 8; ++k) b(-.004f + .05f, .1318f, -.10f + float(k) * .016f, .10f, .002f, .007f, dark, kSatin, 0);
+  // Mainboard: chips, slots, heat sinks, traces
+  const float px = -W + .018f;  // its surface
+  b(px - .003f, .325f, .030f, .004f, .350f, .330f, board, kSatin, .001f);
+  for (int k = 0; k < 11; ++k) b(px, .180f + float(k) * .0075f, .065f + .012f * float(k % 3), .0006f, .0012f, .150f - .010f * float(k % 4), {.42f, .66f, .56f}, kSatin, 0);
+  for (int k = 0; k < 7; ++k) b(px + .012f, .480f - .0f, -.005f + float(k) * .015f, .024f, .030f, .009f, metal * .55f, kSatin, .001f), b(px + .012f, .440f - float(k) * .014f, .140f, .026f, .008f, .032f, metal * .55f, kSatin, .001f);
+  b(px + .022f, .425f, .158f, .040f, .120f, .030f, {.40f, .40f, .43f}, kSatin, .004f), b(px + .043f, .425f, .158f, .0015f, .090f, .004f, light, kGlow, 0);  // cover over the sockets
+  for (int k = 0; k < 4; ++k) {  // memory with a light on each stick
+    float z = -.075f + float(k) * .013f;
+    b(px + .022f, .400f, z, .040f, .132f, .006f, k % 2 ? V3{.48f, .48f, .52f} : V3{.60f, .60f, .64f}, kSatin, .001f), b(px + .0435f, .400f, z, .004f, .132f, .006f, light * (k % 2 ? .9f : 1.1f), kGlow, 0);
+  }
+  b(px + .006f, .195f, -.060f, .010f, .050f, .060f, {.46f, .46f, .50f}, kSatin, .003f), b(px + .0115f, .195f, -.060f, .001f, .014f, .030f, light * .8f, kGlow, 0);  // chip set
+  b(px + .005f, .205f, .070f, .009f, .022f, .085f, {.50f, .50f, .54f}, kSatin, .002f);                                                                             // drive under a cooler
+  for (float y : {.165f, .232f}) b(px + .004f, y, .080f, .009f, .007f, .100f, dark, kSatin, 0);
+  b(px + .006f, .330f, -.112f, .012f, .055f, .012f, dark, kSatin, .001f);
+  for (int k = 0; k < 6; ++k) m.tube({px, .470f - float(k % 2) * .012f, -.040f + float(k) * .010f}, {px + .010f, .470f - float(k % 2) * .012f, -.040f + float(k) * .010f}, .0035f, .0035f, {.50f, .50f, .52f}, kSatin, 8);
+  // Water cooling: pump on the processor, hoses up to the radiator in the roof
+  m.tube({px, .385f, .060f}, {px + .048f, .385f, .060f}, .036f, .034f, {.085f, .085f, .095f}, kSatin, 32), m.tube({px + .048f, .385f, .060f}, {px + .0485f, .385f, .060f}, .030f, .030f, {.03f, .05f, .05f}, kGloss, 32);
+  for (int k = 0; k < 32; ++k) { float a = float(k) * .19635f, c = a + .19635f; m.tube({px + .049f, .385f + std::cos(a) * .0310f, .060f + std::sin(a) * .0310f}, {px + .049f, .385f + std::cos(c) * .0310f, .060f + std::sin(c) * .0310f}, .0022f, .0022f, light, kGlow, 6); }
+  for (int k = 0; k < 3; ++k) b(px + .0495f, .392f - float(k) * .008f, .060f, .001f, .003f, .026f - float(k) * .007f, light, kGlow, 0);
+  b(0, .492f, .010f, .170f, .030f, .400f, {.180f, .180f, .195f}, kSatin, .004f);
+  for (int k = 0; k < 24; ++k) b(.0855f, .492f, -.170f + float(k) * .0156f, .002f, .022f, .004f, metal * .45f, kSatin, 0);
+  for (float z : {-.085f, .100f}) {
+    b(0, .470f, z, .160f, .014f, .160f, dark, kSatin, .003f), ring({0, .4625f, z}, .072f, .0035f, light, kGlow, true), m.tube({0, .4625f, z}, {0, .464f, z}, .022f, .022f, {.10f, .10f, .11f}, kSatin, 20);
+    for (int k = 0; k < 7; ++k) { float a = float(k) * .8976f; V3 d{std::cos(a), 0, std::sin(a)}, s{-d.z, 0, d.x}; V3 c{0, .4635f, z}; m.tri(c + d * .022f - s * .010f, c + d * .064f - s * .004f, c + d * .060f + s * .026f + V3{0, -.004f, 0}, {0, -1, 0}, {.28f, .38f, .35f}, kSatin), m.tri(c + d * .022f - s * .010f, c + d * .060f + s * .026f + V3{0, -.004f, 0}, c + d * .022f + s * .010f, {0, -1, 0}, {.28f, .38f, .35f}, kSatin); }
+  }
+  for (float k : {0.f, 1.f}) cable({{px + .040f, .398f - k * .024f, .030f}, {px + .075f, .400f - k * .024f, .012f - k * .012f}, {px + .095f, .420f, -.030f - k * .022f}, {px + .085f, .452f, -.085f - k * .024f}, {px + .080f, .480f, -.120f - k * .024f}}, .0075f, {.200f, .200f, .215f});
+  // Graphics card, lying across the board, held by a little post
+  const float gy = .262f, gz = .020f;
+  b(px + .078f, gy, gz, .140f, .040f, .300f, {.50f, .50f, .54f}, kSatin, .008f), b(px + .076f, gy + .0225f, gz, .132f, .004f, .290f, {.34f, .34f, .37f}, kSatin, .001f);  // body and back plate
+  for (int k = 0; k < 6; ++k) b(px + .076f, gy + .0250f, gz - .118f + float(k) * .014f, .085f, .0015f, .006f, dark, kSatin, 0);
+  b(px + .1485f, gy + .004f, gz - .060f, .0015f, .005f, .150f, light, kGlow, 0), b(px + .1485f, gy + .004f, gz + .080f, .0015f, .016f, .060f, {.60f, .62f, .64f}, kSatin, 0), b(px + .1495f, gy + .004f, gz + .080f, .0012f, .009f, .046f, light, kGlow, 0);
+  for (float z : {-.095f, .0f, .095f}) m.tube({px + .078f, gy - .0205f, gz + z}, {px + .078f, gy - .0225f, gz + z}, .042f, .042f, dark, kSatin, 24), ring({px + .078f, gy - .0225f, gz + z}, .043f, .0022f, light * .8f, kGlow, true, 24);
+  b(px + .076f, gy - .0005f, gz + .155f, .130f, .060f, .004f, metal, kSatin, 0), m.tube({.026f, .131f, -.105f}, {.026f, gy - .020f, -.105f}, .0045f, .0045f, metal, kSatin, 10);
+  // Cables, in two colours
+  for (int k = 0; k < 6; ++k) {
+    V3 col = k % 2 ? V3{.22f, .80f, .52f} : V3{.80f, .80f, .80f};
+    float z = -.100f + float(k) * .0062f;
+    cable({{px + .120f, gy + .012f, z + .010f}, {px + .155f, gy + .036f, z - .006f}, {px + .150f, gy + .020f, z - .050f}, {px + .120f, .190f, z - .062f}, {px + .095f, .132f, z - .060f}}, .0026f, col);
+    cable({{px + .010f, .312f + float(k) * .0070f, -.112f}, {px + .026f, .312f + float(k) * .0070f, -.126f}, {px + .020f, .300f + float(k) * .004f, -.150f}, {px - .002f, .290f, -.156f}}, .0026f, col);
+  }
+  b(0, .285f, D - .004f, 2 * W - .02f, .47f, .004f, shell * 1.6f, kSatin, 0);  // the back wall
+  // Frame of the glass and its screws
+  for (float z : {-D + .022f, D - .022f}) for (float y : {.052f, H - .022f}) m.tube({W - .001f, y, z}, {W + .006f, y, z}, .0075f, .0065f, metal, kSatin, 16);
+  b(W - .020f, .046f, 0, .003f, .004f, .46f, light, kGlow, 0), b(W - .026f, H - .0115f, 0, .012f, .004f, .46f, {.80f, 1, .90f}, kGlow, 0);  // light along the floor and the roof
+  // Behind: sockets and leads
+  for (int k = 0; k < 5; ++k) b(px + .022f, .455f - float(k) * .022f, D + .001f, .030f, .012f, .006f, k % 2 ? V3{.12f, .30f, .55f} : dark, kSatin, .001f);
+  m.at({});
+}
+
 void workbench(Mesh& m) {
   auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kPaint, float r = .006f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
   V3 top{.74f, .75f, .77f};
   b(5.97f, .745f, 2.15f, .96f, .04f, 3.9f, top, kSatin, .012f), b(4.72f, .745f, 3.74f, 1.60f, .04f, .82f, top, kSatin, .012f);
   for (auto [x, z] : {std::pair{5.6f, .28f}, std::pair{6.38f, .28f}, std::pair{4.0f, 3.42f}, std::pair{4.0f, 4.08f}, std::pair{5.56f, 3.36f}}) b(x, .36f, z, .05f, .73f, .05f, kIron, kSatin);
-  b(6.0f, .36f, 1.0f, .62f, .62f, .46f, kIron, kSatin, .01f);
-  for (int k = 0; k < 3; ++k) b(5.685f, .18f + float(k) * .19f, 1.0f, .012f, .17f, .42f, {.22f, .22f, .24f}, kSatin), b(5.675f, .22f + float(k) * .19f, 1.0f, .014f, .012f, .16f, kSteel, kSatin);
-  for (int k = 0; k < 3; ++k) {  // monitors on arms, keyboards, mice
-    float z = .85f + float(k) * 1.05f;
-    b(6.2f, 1.2f, z, .035f, .56f, .96f, kBlack, kSatin, .008f), b(6.26f, 1.1f, z, .05f, .2f, .2f, kBlack, kSatin), b(6.28f, .9f, z, .04f, .3f, .06f, kIron, kSatin), b(6.25f, .772f, z, .2f, .014f, .26f, kIron, kSatin, .005f);
-    b(5.72f, .769f, z + .02f, .34f, .004f, .78f, {.12f, .12f, .13f}, kFabric, 0);
-    b(5.75f, .782f, z - .08f, .15f, .02f, .44f, {.15f, .15f, .16f}, kSatin, .005f);
-    for (int r = 0; r < 5; ++r) for (int c = 0; c < 14; ++c) b(5.695f + float(r) * .027f, .794f, z - .08f - .195f + float(c) * .03f, .022f, .008f, .025f, (r * 14 + c) % 23 ? V3{.26f, .26f, .28f} : V3{.2f, .7f, .42f}, kPaint, 0);
-    m.ball({5.74f, .785f, z + .26f}, {.052f, .02f, .03f}, {.17f, .17f, .18f}, kSatin, 14);
-  }
+  b(6.0f, .36f, .70f, .62f, .62f, .46f, kIron, kSatin, .01f);
+  for (int k = 0; k < 3; ++k) b(5.685f, .18f + float(k) * .19f, .70f, .012f, .17f, .42f, {.22f, .22f, .24f}, kSatin), b(5.675f, .22f + float(k) * .19f, .70f, .014f, .012f, .16f, kSteel, kSatin);
+  for (int k = 0; k < 3; ++k) monitor(m, screenAt(k), k == 1);
+  // One keyboard and one mouse, on a wide mat
+  const float mid = screenAt(1).mid.z;
+  b(5.72f, .7665f, mid + .06f, .36f, .003f, .92f, {.105f, .105f, .115f}, kFabric, 0);
+  for (float s : {-1.f, 1.f}) b(5.72f + s * .179f, .7672f, mid + .06f, .003f, .0026f, .92f, kGreen * .55f, kPaint, 0), b(5.72f, .7672f, mid + .06f + s * .459f, .36f, .0026f, .003f, kGreen * .55f, kPaint, 0);
+  keyboard(m, {5.71f, .768f, mid - .03f}, -1.5708f), mouse(m, {5.71f, .768f, mid + .33f}, -1.60f);
+  // Headphones on a stand, a notebook with a pen
+  V3 hp{5.86f, .765f, mid + .86f};
+  m.lathe(hp, {{.055f, 0}, {.055f, .008f}, {.012f, .012f}, {.008f, .02f}, {.008f, .235f}, {0, .24f}}, kIron, kSatin, 24);
+  for (int k = 0; k < 12; ++k) { float a = float(k) * .2618f, c = a + .2618f; auto p = [&](float t) { return hp + V3{std::cos(t) * .030f, .165f + std::sin(t) * .092f, std::cos(t) * .078f}; }; m.tube(p(a), p(c), .0085f, .0085f, {.12f, .12f, .13f}, kSatin, 8); }
+  for (float s : {-1.f, 1.f}) { V3 c = hp + V3{s * .030f, .135f, s * .078f}, o = unit({s * .030f, 0, s * .078f}); m.tube(c - o * .016f, c + o * .002f, .034f, .037f, {.07f, .07f, .075f}, kFabric, 22), m.tube(c + o * .002f, c + o * .016f, .036f, .028f, {.15f, .15f, .165f}, kSatin, 22), m.tube(c + o * .016f, c + o * .017f, .016f, .016f, kGreen, kGlow, 20); }
+  m.at({5.72f, .765f, mid - .74f}, .28f), b(0, .008f, 0, .150f, .014f, .205f, {.20f, .36f, .31f}, kCard, .003f), b(.004f, .008f, 0, .147f, .010f, .200f, {.93f, .92f, .88f}, kPaint, 0), b(.052f, .0155f, 0, .006f, .001f, .206f, {.10f, .12f, .12f}, kFabric, 0);
+  m.tube({-.045f, .0195f, -.070f}, {-.020f, .0195f, .062f}, .0042f, .0042f, {.12f, .13f, .15f}, kGloss, 10), m.tube({-.020f, .0195f, .062f}, {-.0175f, .0195f, .075f}, .0042f, .0010f, kSteel, kSatin, 10), m.at({});
   b(6.44f, .80f, 2.1f, .012f, .012f, 3.6f, kGreen, kGlow, 0);  // light strips
   b(5.50f, .722f, 2.1f, .01f, .008f, 3.6f, kGreen * .8f, kGlow, 0);
   b(kX1 - .03f, 2.1f, 2.1f, .05f, .9f, 1.6f, kBlack, kSatin, .01f);
-  // Computer with a glass side
-  float cx = 4.28f, cz = 3.80f;
-  b(cx, .785f, cz, .26f, .03f, .52f, kBlack, kSatin), b(cx, 1.255f, cz, .26f, .03f, .52f, kBlack, kSatin), b(cx - .12f, 1.02f, cz, .012f, .46f, .52f, kBlack, kSatin);
-  for (float x : {-.12f, .12f}) for (float z : {-.25f, .25f}) b(cx + x, 1.02f, cz + z, .018f, .46f, .018f, kBlack, kSatin);
-  b(cx - .105f, 1.02f, cz, .012f, .40f, .44f, {.08f, .20f, .13f}), b(cx, .99f, cz + .02f, .12f, .035f, .30f, {.20f, .21f, .22f}, kSatin), b(cx, .99f, cz - .132f, .10f, .012f, .004f, kGreen, kGlow, 0);
-  b(cx - .02f, 1.12f, cz + .02f, .10f, .12f, .10f, {.3f, .3f, .32f}, kSatin);
-  for (float y : {.90f, 1.14f}) {
-    for (int k = 0; k < 20; ++k) { float a = float(k) * .31416f, e = a + .31416f; m.tube({cx + std::cos(a) * .085f, y + std::sin(a) * .085f, cz - .25f}, {cx + std::cos(e) * .085f, y + std::sin(e) * .085f, cz - .25f}, .007f, .007f, kGreen, kGlow, 5); }
-    for (int k = 0; k < 7; ++k) m.leaf({cx, y, cz - .243f}, 0, float(k) * .898f, .075f, .018f, .4f, {.16f, .30f, .22f}, kSatin);
-  }
-  b(cx, 1.23f, cz, .2f, .008f, .46f, kGreen, kGlow, 0);
+  computer(m, kComputer);
   // Meter, mug, small plant, stool
-  m.at({4.72f, .80f, 3.62f}, .35f), b(0, 0, 0, .09f, .035f, .17f, {.16f, .17f, .16f}, kSatin, .012f), b(0, .019f, -.04f, .06f, .003f, .05f, {.45f, .95f, .6f}, kGlow, 0);
+  m.at({4.82f, .80f, 3.62f}, .35f), b(0, 0, 0, .09f, .035f, .17f, {.16f, .17f, .16f}, kSatin, .012f), b(0, .019f, -.04f, .06f, .003f, .05f, {.45f, .95f, .6f}, kGlow, 0);
   for (int k = 0; k < 6; ++k) b(-.02f + float(k % 3) * .02f, .019f, .01f + float(k / 3) * .025f, .012f, .004f, .012f, k ? V3{.7f, .7f, .7f} : V3{.9f, .3f, .2f}, kPaint, 0);
   m.at({});
   mug(m, 5.30f, .765f, 3.60f, {.24f, .30f, .28f}), succulent(m, 5.05f, .765f, 3.92f, .12f), succulent(m, 5.22f, .765f, 3.98f, .09f);
-  m.lathe({5.0f, 0, 2.2f}, {{.20f, .60f}, {.205f, .62f}, {.205f, .655f}, {.19f, .67f}, {0, .675f}}, {.30f, .22f, .16f}, kGloss, 28), m.tube({5.0f, .03f, 2.2f}, {5.0f, .60f, 2.2f}, .022f, .022f, kSteel, kSatin);
-  m.lathe({5.0f, 0, 2.2f}, {{.22f, 0}, {.22f, .015f}, {.03f, .04f}, {0, .04f}}, kIron, kSatin, 28);
+  m.lathe({5.0f, 0, mid}, {{.20f, .60f}, {.205f, .62f}, {.205f, .655f}, {.19f, .67f}, {0, .675f}}, {.30f, .22f, .16f}, kGloss, 28), m.tube({5.0f, .03f, mid}, {5.0f, .60f, mid}, .022f, .022f, kSteel, kSatin);
+  m.lathe({5.0f, 0, mid}, {{.22f, 0}, {.22f, .015f}, {.03f, .04f}, {0, .04f}}, kIron, kSatin, 28);
 }
 
 void frontWall(Mesh& m) {  // pictures, coats and a side table between the door and the bench
@@ -511,6 +676,11 @@ const std::vector<Solid>& solids() {
 float floorAt(float x, float z) {
   float in = std::min({x + 2.8f, 2.8f - x, z + 1.9f, 2.1f - z});
   return in < 0 ? 0 : in < .35f ? -.18f : -.36f;
+}
+
+Screen screenAt(int i) {
+  float a = float(i - 1) * (kScreenW / kScreenBend + .022f);  // along the circle, to the viewer's right
+  return {{6.20f - kScreenBend * (1 - std::cos(a)), 1.20f, 1.95f + kScreenBend * std::sin(a)}, {-std::sin(a), 0, std::cos(a)}, -1.5707963f - a};
 }
 
 V3 recordAt(int i) { return {2.74f - float(i % 5) * .37f, i < 5 ? 1.75f : 1.34f, kZ1 - .035f}; }

@@ -5,6 +5,7 @@
 
 #include <string>
 
+#include "keeper.h"
 #include "mesh.h"
 #include "room.h"
 
@@ -26,11 +27,12 @@ class Scene {
     float hour;     // 0 to 24, decides sun and sky
     float seconds;  // for clouds and leaves
     bool wide = false;  // the picture for all monitors, kept apart from the one for the middle monitor only
+    KeeperPose keeper{};
   };
   void begin(const View& v);
   enum Look { Lit, Glow, Screen, Glass };  // Glass: no texture, and last, as it lies over the rest
   // right/up are half extents; texture row 0 is the top edge.
-  void picture(GLuint tex, V3 center, V3 right, V3 up, Look look, V3 gain = {1, 1, 1});  // gain tints; for Glow it is the brightness on screen
+  void picture(GLuint tex, V3 center, V3 right, V3 up, Look look, V3 gain = {1, 1, 1}, float bend = 0);  // bend: half the angle of a curved screen; gain tints; for Glow it is the brightness on screen
   void end();
   // Puts a part of a finished picture on the current window, w x h pixels in size. x and y
   // are from the picture's lower left corner; whole is where this window sits among all
@@ -68,7 +70,7 @@ class Scene {
   GLuint mirror_ = 0, soft_ = 0;
   GLint uSoftStep_ = 0;
   V3 fire_;  // its light without the flicker
-  GLint uPic_[6], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_, uPart_, uWhole_;
+  GLint uPic_[6], uPose_[2], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_, uPart_, uWhole_;
 
   struct alignas(16) Frame {  // std140, mirrored in the shaders
     float vp[16], sunM[16], lampM[kLamps][16];
