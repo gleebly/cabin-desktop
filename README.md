@@ -28,8 +28,17 @@ choose **Cabin** in the session list and log in. Your current desktop stays as i
 |---|---|
 | Look around first, in a window | `cabin-session --window` |
 | Update | run the install line again |
-| Remove | the same line with `-s -- --remove` after `bash` |
 | Needs | a 64-bit PC and a graphics card with OpenGL ES 3.1 (about 2014 or newer) |
+
+To remove Cabin, log in to your other desktop and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gleebly/cabin-desktop/main/install.sh | bash -s -- --remove
+```
+
+This takes away Cabin and the packages only it needed. Your apps and files stay. Two small
+folders are left, which you can delete: `~/.cache/cabin-desktop` (build files) and
+`~/.local/state/cabin` (logs).
 
 Read [what the script does](install.sh) before you run it, as with any script from the
 internet. Something wrong? See [troubleshooting](docs/SETUP.md#troubleshooting). Cabin is
