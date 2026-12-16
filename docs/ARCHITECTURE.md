@@ -1,0 +1,145 @@
+# Architecture
+
+## Decision
+
+**Approach A, with the compositor inside the 3D process.** Cabin is one program:
+a small Wayland server, a room renderer and a state machine sharing one thread
+and one GL context. There is no separate headless compositor, no PipeWire
+capture and no IPC on the frame path.
+
+| | A: nested, in-process (built) | A: nested, separate process | B: bare metal (DRM/KMS) |
+|---|---|---|---|
+| Frame path | client DMA-BUF -> GL texture | client -> compositor -> PipeWire or socket -> engine | client DMA-BUF -> GL/Vulkan texture |
+| Added copies | 1 on the GPU (window flattening) | 1-2, plus a process hop | 1, or 0 with direct scanout |
+| Input | function call | needs a protocol | libinput, owned by us |
+| Crash of the room | closes the apps | apps can survive | closes the session |
+| Development | runs in a window | runs in a window | needs a spare TTY or VM |
+| Also needed | - | IPC protocol, sync | modesetting, seats, hotplug, VT switching, locking |
+
+B is not a rewrite of A. The compositor core (`core/`) has no idea a room exists,
+so going bare metal replaces only the window and input layer under it.
+
+**Why not PipeWire?** It is for capturing windows that belong to *another*
+compositor. Here we are the compositor and already hold the buffers. PipeWire
+becomes relevant for the reverse: letting apps screen-share the TV.
+
+**Language and engine.** The prototype is C++20 on libwayland-server, SDL3 and
+GLES 3. The trade-offs for the next stage:
+
+- *Godot 4* is the best fit for the final room (editor, lighting, animation). The
+  core can be wrapped as a GDExtension. The work is texture sharing: Godot
+  renders with Vulkan, so the flattened window texture must be exported as a
+  DMA-BUF and imported through `RenderingDevice`, with explicit sync. Prove that
+  in isolation before moving art across.
+- *Smithay* or *wlroots* should replace the hand-written protocol code once we
+  need Xwayland, pointer locking, drag and drop, or bare metal. The interface in
+  `core/compositor.h` is small so that this swap stays contained.
+
+## Data flow
+
+```
+ App Shelf                                        Bazaar / Workbench
+ .desktop files                                   bazaar.sh, btop
+     | scanDesktopApps, execToArgv                     | in a terminal
+     +---------------------+---------------------------+
+                           v
+                    SlotTable.place() --- full? ---> waiting pile (not started)
+                           |                              | a slot frees up
+                           v                              |
+                    posix_spawn  <------------------------+
+                    WAYLAND_DISPLAY=wayland-N
+                           |
+ ==========================|================================ process boundary ==
+                           v
+   +------------ client (Firefox, Alacritty, Konsole...) -----------+
+   |  GPU: DMA-BUF fds + modifiers        CPU: wl_shm pool          |
+   +--------|----------------------------------|--------------------+
+            | linux-dmabuf-v1                  | wl_shm              ^
+ ===========|==================================|=====================|==========
+            v                                  v                     |
+   EGLImage (zero-copy)               glTexSubImage2D (damage)       |
+            +----------------+-----------------+                     |
+                             v                                       |
+   flatten: window + subsurfaces + dialogs + popups                  |
+   into one TV-sized RGBA8 texture with mipmaps                      |
+            |                                                        |
+            +--> Walk, Focus: textured quad on the TV mesh           |
+            |                 (its average colour lights the room)   |
+            +--> Fullscreen:  letterboxed blit, room not drawn       |
+                             |                                       |
+                             v                                       |
+                 SDL_GL_SwapWindow -> host compositor                |
+                             |                                       |
+                 wl_surface.frame done ------------------------------+
+                                                                     |
+   host input -> SDL -> ModeMachine --- World ---> walk, interact    |
+                             |--------- Consumed, Slot -> shell      |
+                             +--------- App --> HID->evdev key ------+
+                                                pixel->TV plane->px
+```
+
+PipeWire sits beside this, unused on the display path. Apps' audio goes straight
+to the host's PipeWire server.
+
+## Input state machine (`app/modes.h`)
+
+```
+               E at TV                     Super+F
+   +------+ -----------> +-------+ ------------------> +------------+
+   | WALK |              | FOCUS |                     | FULLSCREEN |
+   +------+ <----------- +-------+ <------------------ +------------+
+      ^  |    Ctrl+Esc                     Super+F          |   ^
+      |  +--------------------- F at TV ---------------------|---+
+      +------------------------ Ctrl+Esc --------------------+
+```
+
+| | Walk | Focus | Fullscreen |
+|---|---|---|---|
+| Host pointer | locked, turns the camera | free | free |
+| Keyboard | room | app, after shell shortcuts | app, after shell shortcuts |
+| Host shortcuts | active | inhibited | inhibited |
+| Camera blend | 0 | 1 | 2 |
+
+- **Entering** takes 0.45 s. Input is swallowed until the camera arrives, so the
+  `E` that opened the TV, or a stray click, never lands in the app.
+- **Leaving** is immediate: the app loses keyboard focus in the same event as
+  `Ctrl+Esc`, and the camera glides back afterwards. The Wayland `leave` event
+  releases every held key, so nothing sticks.
+- A key release is forwarded only if the app saw the press.
+- If the app on the TV closes, the nearest slot takes over. With none left, the
+  player stands up.
+
+**Two conflicts in the original brief.** Plain `F` cannot toggle fullscreen while
+an app has the keyboard, or nobody could type the letter f; hence `Super+F`, with
+`--bare-f` for the literal behaviour. `Ctrl+1`-`5` is implemented as specified, but
+it does shadow browser tab switching. `Super+1`-`5` would avoid that.
+
+### Cursor mapping
+
+In Focus and Fullscreen the camera faces the TV squarely at distance `d`:
+
+    t = tan(fov/2) * d
+    u = 0.5 + (2*mx/W - 1) * aspect * t / tvWidth
+    v = 0.5 + (2*my/H - 1) * t / tvHeight
+
+`(u, v)` times the TV resolution gives window pixels. The compositor then finds
+the topmost surface there, honouring input regions, and sends surface-local
+coordinates. While a button is held, the pressed surface keeps the pointer.
+Outside the screen the pointer leaves the app.
+
+## Coffee table (`app/slots.h`)
+
+- A window belongs to the slot whose process is its ancestor. Otherwise (second
+  windows, apps that detach) it takes a free slot of its own.
+- Dialogs with a parent are drawn over it and use no slot.
+- When all five are taken, new launches wait in order and **are not started**
+  until a slot frees. A running app's extra window also waits, already running.
+- An app that exits without ever showing a window gives its slot back after 3 s.
+- Hidden apps get one frame callback per second: they keep running without
+  rendering at full speed.
+
+## Security
+
+Nested apps have the same access as any app you run: this is not a sandbox. Apps
+cannot read each other's input or pixels through Cabin, and the clipboard goes
+only to the focused app. `Exec` lines never pass through a shell.
