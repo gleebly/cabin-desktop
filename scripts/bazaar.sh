@@ -19,23 +19,55 @@ rank() { awk -F'\t' -v q="$1" '!seen[$1 FS $2]++ {r = $2==q ? 0 : index($2,q)==1
 
 if [[ ${1:-} == --search ]]; then search "${2:?query}" | rank "$2"; exit; fi
 
-printf '%s\n' "${green}${bold}THE BAZAAR${off}" "\"Welcome in. What are you looking for?\"" ""
-have paru || echo "${dim}(paru is not installed, so no AUR results)${off}"
-have flatpak || echo "${dim}(flatpak is not installed, so no Flatpak results)${off}"
+pause() { read -rsn1 -p $'\nPress any key to continue '; echo; }
 
-while read -erp $'\nSearch (empty to leave): ' q && [[ -n $q ]]; do
+install_one() { # source, package
+  case $1 in
+    pacman) sudo pacman -S --needed -- "$2" ;;
+    aur) paru -S --needed -- "$2" ;;
+    flatpak) flatpak install -- "$2" ;;
+  esac
+}
+
+shop() { # query
+  local q=$1 rows n i src name desc
   mapfile -t rows < <(search "$q" | rank "$q" | head -n 25)
-  if ((${#rows[@]} == 0)); then echo "\"Nothing like that in stock.\""; continue; fi
+  if ((${#rows[@]} == 0)); then echo "\"Nothing like that in stock.\""; return; fi
   for i in "${!rows[@]}"; do
     IFS=$'\t' read -r src name desc <<<"${rows[i]}"
     printf '%s%3d%s  %-8s %s%-28s%s %s\n' "$green" $((i + 1)) "$off" "$src" "$bold" "$name" "$off" "${desc:0:90}"
   done
-  read -erp "Number to buy (empty to search again): " n
-  [[ $n =~ ^[0-9]+$ ]] && n=$((10#$n)) && ((n >= 1 && n <= ${#rows[@]})) || continue
+  read -erp "Number to install (empty to search again): " n
+  [[ $n =~ ^[0-9]{1,3}$ ]] && n=$((10#$n)) && ((n >= 1 && n <= ${#rows[@]})) || return
   IFS=$'\t' read -r src name _ <<<"${rows[n - 1]}"
-  case $src in
-    pacman) sudo pacman -S --needed -- "$name" ;;
-    aur) paru -S --needed -- "$name" ;;
-    flatpak) flatpak install -- "$name" ;;
-  esac && echo "\"Pleasure doing business.\""
+  if install_one "$src" "$name"; then echo "\"Pleasure doing business. It's on your shelf.\""
+  else echo "\"That didn't go through.\""; fi
+}
+
+remove() {
+  local q name
+  read -erp "Remove which package? " q
+  [[ -n $q ]] || return
+  if pacman -Qq -- "$q" >/dev/null 2>&1; then sudo pacman -Rs -- "$q"; return; fi
+  if have flatpak && flatpak info -- "$q" >/dev/null 2>&1; then flatpak uninstall -- "$q"; return; fi
+  echo "\"You don't own that. Did you mean one of these?\""
+  pacman -Qq | grep -iF -- "$q" | head -n 10
+}
+
+update() {
+  if have paru; then paru -Syu; else sudo pacman -Syu; fi
+  have flatpak && flatpak update
+}
+
+printf '%s\n' "${green}${bold}THE BAZAAR${off}" "\"Welcome in. What are you looking for?\"" ""
+have paru || echo "${dim}(paru is not installed, so no AUR results)${off}"
+have flatpak || echo "${dim}(flatpak is not installed, so no Flatpak results)${off}"
+
+[[ -n ${1:-} ]] && shop "$1"
+while read -erp $'\nSearch, or :update  :remove  (empty to leave): ' q && [[ -n $q ]]; do
+  case $q in
+    :u*) update; pause ;;
+    :r*) remove; pause ;;
+    *) shop "$q" ;;
+  esac
 done

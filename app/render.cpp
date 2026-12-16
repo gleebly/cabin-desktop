@@ -321,6 +321,25 @@ Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::s
   return cache_[key] = t;
 }
 
+void Renderer::icon(Tex& t, int px, const std::string& path) {
+  paint(t, px, px, [&](cairo_t* c) { drawIcon(c, path, 0, 0, px); });
+}
+void Renderer::pixels(Tex& t, int w, int h, const std::vector<uint32_t>& argb) {
+  std::vector<uint32_t> pm(argb.size());
+  for (size_t i = 0; i < argb.size(); ++i) {
+    uint32_t p = argb[i], a = p >> 24;
+    auto mul = [&](int sh) { return ((p >> sh & 255) * a / 255) << sh; };
+    pm[i] = a << 24 | mul(16) | mul(8) | mul(0);
+  }
+  paint(t, w, h, [&](cairo_t* c) {
+    cairo_surface_t* s = cairo_image_surface_create_for_data(reinterpret_cast<unsigned char*>(pm.data()), CAIRO_FORMAT_ARGB32, w, h, w * 4);
+    cairo_set_source_surface(c, s, 0, 0);
+    cairo_paint(c);
+    cairo_set_source_rgb(c, 0, 0, 0);  // drop the reference to our pixels
+    cairo_surface_destroy(s);
+  });
+}
+
 V3 hashColor(const std::string& s) {
   uint32_t h = 2166136261u;
   for (unsigned char c : s) h = (h ^ c) * 16777619u;

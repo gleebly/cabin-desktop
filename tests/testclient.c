@@ -39,8 +39,8 @@ int main(int argc, char** argv) {
       if (e.type == SDL_EVENT_MOUSE_MOTION && SDL_GetWindowRelativeMouseMode(w)) fprintf(f, "rel %.0f %.0f\n", e.motion.xrel, e.motion.yrel);
       if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
         fprintf(f, "key %s\n", SDL_GetKeyName(e.key.key));
-        if (copy && e.key.key == SDLK_C) SDL_SetClipboardText(copy);
-        if (paste && e.key.key == SDLK_V) { char* t = SDL_GetClipboardText(); fprintf(f, "paste %s\n", t); SDL_free(t); }
+        if (copy && e.key.key == SDLK_C) SDL_SetClipboardText(copy), SDL_SetPrimarySelectionText(copy);
+        if (paste && e.key.key == SDLK_V) { char* t = SDL_GetClipboardText(); fprintf(f, "paste %s\n", t); SDL_free(t); t = SDL_GetPrimarySelectionText(); fprintf(f, "primary %s\n", t); SDL_free(t); }
       }
     }
     SDL_SetRenderDrawColor(r, (Uint8)(frames++ & 255), 90, 160, 255);

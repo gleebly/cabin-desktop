@@ -7,18 +7,20 @@
 | X11 apps and games | Done: Firefox on X11, OpenGL, Vulkan, SDL. Steam and Proton not tried yet |
 | Walk / Focus / Fullscreen | Done |
 | Login session: power, lock, volume, notifications, password prompts | Tested in a virtual KWin, not yet from a real login |
-| Bazaar | Search tested, installing not yet |
+| Search, tray icons and menus, media keys, shelf that updates itself | Done, tested with stand-in apps |
+| Drag and drop, middle-click paste | Done between Wayland apps, not to or from X11 apps. Dragging tested inside Firefox only |
+| Programs that start with the session | Wired up through systemd, not yet run in a real login |
+| Video holds off the lock screen | Written, not tested |
+| Bazaar | Install and remove tested with a stand-in pacman, not yet with a real package |
 
 ## Next: living in it
 
 1. First real login on this machine, then on bare metal.
 2. Steam and a Proton game.
-3. Programs that start with the session, such as Discord or Nextcloud.
-4. A place for apps that hide in a system tray. Without one, start the app again from
-   the shelf to bring its window back.
-5. Screen blanking when idle, brightness keys, Bluetooth, media keys.
-6. More than one monitor: today the others stay empty.
-7. Screen sharing, drag and drop, middle-click paste, input methods, HiDPI scaling.
+3. Screen blanking when idle, brightness keys, Bluetooth.
+4. More than one monitor: today the others stay empty.
+5. Screen sharing, input methods, HiDPI scaling.
+6. Tray icons for old X11 programs that predate StatusNotifierItem.
 
 ## Later: the real room
 

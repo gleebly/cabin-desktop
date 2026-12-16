@@ -41,6 +41,7 @@ std::string hostTheme(const std::string& home) {  // KDE's setting; others fall 
 
 void IconIndex::build() {
   built_ = true;
+  index_.clear();
   std::string home = env("HOME", "/");
   std::vector<std::string> bases{env("XDG_DATA_HOME", home + "/.local/share"), "/usr/local/share", "/usr/share", "/var/lib/flatpak/exports/share"};
   bases.push_back(bases[0] + "/flatpak/exports/share");

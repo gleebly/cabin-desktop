@@ -9,6 +9,7 @@ class IconIndex {
  public:
   // Path of an SVG or PNG for a .desktop Icon value, "" if there is none.
   std::string find(const std::string& icon);
+  void refresh() { built_ = false; }  // after apps were installed
 
  private:
   void build();

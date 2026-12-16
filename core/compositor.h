@@ -58,6 +58,7 @@ class Compositor {
   void frameDone(WindowId, uint32_t ms);  // lets the client draw its next frame
   bool info(WindowId, WindowInfo*) const;
   void close(WindowId);
+  bool keepsAwake(WindowId) const;  // e.g. it is playing a video
 
   // Keyboard focus; 0 releases all held keys and takes input away from clients.
   void focus(WindowId);

@@ -139,12 +139,33 @@ std::vector<std::string> execToArgv(const DesktopApp& a) {
   return argv;
 }
 
-std::vector<DesktopApp> scanDesktopApps() {
+static std::vector<std::string> dataDirs() {
   std::vector<std::string> dirs{env("XDG_DATA_HOME", (env("HOME", "/") + "/.local/share").c_str())};
   for (auto& d : split(env("XDG_DATA_DIRS", "/usr/local/share:/usr/share"), ':')) dirs.push_back(d);
   // Flatpak exports are normally in XDG_DATA_DIRS, but not in bare sessions.
   dirs.push_back(dirs[0] + "/flatpak/exports/share");
   dirs.push_back("/var/lib/flatpak/exports/share");
+  return dirs;
+}
+
+std::string desktopDirsStamp() {
+  std::string s;
+  for (auto& d : dataDirs()) {
+    std::error_code ec;
+    fs::path base = fs::path(d) / "applications";
+    auto add = [&](const fs::path& p) {
+      auto t = fs::last_write_time(p, ec);
+      if (!ec) s += std::to_string(t.time_since_epoch().count()) + ";";
+      ec.clear();
+    };
+    add(base);
+    for (fs::directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec)) if (it->is_directory(ec)) add(it->path());
+  }
+  return s;
+}
+
+std::vector<DesktopApp> scanDesktopApps() {
+  auto dirs = dataDirs();
   std::string locale = env("LC_ALL", env("LC_MESSAGES", env("LANG", "C").c_str()).c_str());
   std::set<std::string> seen;  // earlier directories override later ones, even to hide
   std::vector<DesktopApp> apps;

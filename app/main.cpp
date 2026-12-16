@@ -12,7 +12,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 
 #include "compositor.h"
@@ -22,7 +24,9 @@
 #include "modes.h"
 #include "notify.h"
 #include "render.h"
+#include "search.h"
 #include "slots.h"
+#include "tray.h"
 
 using namespace cabin;
 extern char** environ;
@@ -66,7 +70,7 @@ float floorAt(float x, float z) {
   return in < 0 ? 0 : in < .35f ? -.18f : -.36f;
 }
 
-enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door };
+enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray };
 enum class Leave { None, Logout, Restart, Shutdown };
 struct Target { Hit kind = Hit::None; int i = 0; };
 
@@ -165,6 +169,15 @@ class Cabin {
   // means a test or a nested run, which must never act on the real machine.
   const bool session = getenv("CABIN_SESSION"), privateBus = getenv("CABIN_PRIVATE_BUS");
   Notifier notifier;
+  Tray tray;
+  struct TrayTex { uint32_t serial = 0; Renderer::Tex tex; };
+  std::map<std::string, TrayTex> trayTex;
+  std::string shelfStamp;
+  bool awake = true, superAlone = false;
+
+  struct Found { std::string label; int score; std::function<void()> act; };
+  struct { bool open = false; std::string query; std::vector<Found> found; int sel = 0; } search;
+  bool appInput() const { return modes.appHasInput() && !search.open && menu.items.empty(); }
   std::vector<pid_t> helpers;       // password prompt agent
   std::vector<WindowId> sysWins;    // its windows, shown on the TV above any app
   struct Item { std::string label; std::function<void()> act; };
@@ -234,13 +247,19 @@ class Cabin {
       // Portals and other services start only once they can find the TV.
       helper({"sh", "-c", privateBus ? "dbus-update-activation-environment" + vars
                                      : "dbus-update-activation-environment --systemd" + vars + "; systemctl --user start cabin-session.target"});
+      tray.init();
+      tray.onMenu = [this](const TrayItem& t, std::vector<TrayMenuEntry> es) {
+        std::vector<Item> m;
+        for (auto& e : es)
+          if (m.size() < 14) m.push_back({e.label, [this, o = t.owner, p = t.menu, id = e.id] { tray.pickMenu(o, p, id); }});
+        openMenu(t.name(), m);
+      };
       if (!notifier.init([this](const std::string& t, double s) { say(t, s, true); })) say("Another program is handling notifications");
       const char* custom = getenv("CABIN_AUTH_AGENT");
       for (const char* a : {custom ? custom : "", "/usr/lib/polkit-kde-authentication-agent-1", "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1", "/usr/bin/lxqt-policykit-agent"})
         if (*a && session && (a == custom || !privateBus) && !access(a, X_OK)) { helpers.push_back(helper({a})); break; }
     }
-    apps = scanDesktopApps();
-    for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i)), iconOf.push_back(icons.find(apps[i].icon));
+    stockShelf();
     r.paint(idle, 1280, 720, [&](cairo_t* c) {
       cairo_pattern_t* g = cairo_pattern_create_radial(640, 300, 40, 640, 360, 800);
       cairo_pattern_add_color_stop_rgb(g, 0, .07, .30, .28);
@@ -263,6 +282,28 @@ class Cabin {
       for (std::string l; std::getline(f, l);) if (!l.empty() && l[0] != '#') script.push_back(l);
     }
     return true;
+  }
+
+  void stockShelf() {
+    shelfStamp = desktopDirsStamp();
+    apps = scanDesktopApps();
+    iconOf.clear();
+    for (auto& b : bays) b.clear();
+    for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i)), iconOf.push_back(icons.find(apps[i].icon));
+    for (int b = 0; b < kShelves; ++b) page[b] = std::min(page[b], std::max(0, (int(bays[b].size()) - 1) / kPerPage));
+    look = {};
+  }
+  void checkShelf() {  // apps installed or removed while we run, by the Bazaar or anything else
+    if (desktopDirsStamp() == shelfStamp) return;
+    std::set<std::string> had;
+    for (auto& a : apps) had.insert(a.id);
+    icons.refresh();
+    stockShelf();
+    if (search.open) runSearch();
+    std::string fresh;
+    int n = 0;
+    for (auto& a : apps) if (!had.count(a.id) && ++n <= 3) fresh += (n > 1 ? ", " : "") + a.name;
+    if (n) say("New on the shelf: " + fresh + (n > 3 ? " and more" : ""), 6, true);
   }
 
   // ---- processes ------------------------------------------------------------
@@ -450,7 +491,7 @@ class Cabin {
       case SDL_EVENT_MOUSE_MOTION:
         if (modes.mode() == Mode::Walk) {
           if (captured) turn(e.motion.xrel * .0022f, -e.motion.yrel * .0022f);
-        } else if (modes.appHasInput()) {
+        } else if (appInput()) {
           wl.pointerRelative(e.motion.xrel, e.motion.yrel, ms());
           if (!wl.pointerLocked()) pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
         } else {
@@ -471,12 +512,17 @@ class Cabin {
   void key(SDL_Scancode sc, bool down) {
     held[sc] = down;
     uint32_t ev = sc < 232 ? kHid[sc] : 0;
+    bool super = sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI;
+    if (super && !down && superAlone) toggleSearch();
+    superAlone = super && down;
+    if (super) return;  // reserved for the desktop
     if (!down) {
       if (ev) wl.key(ev, false, ms());  // ignored unless the client saw the press
       return;
     }
     if (systemKey(sc)) return;
-    if (!menu.items.empty() && modes.mode() == Mode::Walk) { menuKey(sc); return; }
+    if (!menu.items.empty()) { menuKey(sc); return; }
+    if (search.open) { searchKey(sc); return; }
     KeyPress k;
     k.ctrl = held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL];
     k.super = held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI];
@@ -496,6 +542,8 @@ class Cabin {
         if (k.key == Key::E) interact();
         else if (k.key == Key::Digit && k.ctrl) table.show(k.digit - 1);
         else if (k.key == Key::Escape && !k.ctrl) captured = !captured;
+        else if (kc == SDLK_SLASH) toggleSearch();
+        else if (sc == SDL_SCANCODE_X && look.kind == Hit::Tray) tray.openMenu(size_t(look.i));
         else if (sc == SDL_SCANCODE_X && look.kind == Hit::Slot) closeSlot(look.i);
         break;
     }
@@ -507,6 +555,75 @@ class Cabin {
     syncFocus();
   }
 
+  // ---- type to find --------------------------------------------------------------
+  void toggleSearch() {
+    if (!menu.items.empty()) { menu.items.clear(); return; }
+    search.open = !search.open;
+    search.query.clear();
+    if (search.open) std::fill(std::begin(held), std::end(held), false), runSearch();
+    syncFocus();
+  }
+  void runSearch() {
+    auto& f = search.found;
+    f.clear();
+    search.sel = 0;
+    auto add = [&](const std::string& label, const std::string& name, const std::string& comment, int bonus, std::function<void()> act) {
+      if (int s = matchScore(search.query, name, comment)) f.push_back({label, s + bonus, std::move(act)});
+    };
+    for (int i = 0; i < SlotTable::kSlots; ++i)  // running apps first
+      if (table.slots[i]) {
+        WindowInfo w;
+        wl.info(table.slots[i]->window, &w);
+        add("Switch to " + table.slots[i]->name, table.slots[i]->name, w.title, 8, [this, i] { table.show(i); goToTv(); });
+      }
+    for (size_t i = 0; i < tray.items().size(); ++i) {
+      auto& t = tray.items()[i];
+      add(t.name() + "  (in the tray)", t.name(), "", 5, [this, i] { tray.activate(i); });
+    }
+    if (!search.query.empty()) {
+      for (auto& a : apps) add(a.name, a.name, a.comment, 0, [this, a] { launchApp(a); goToTv(); });
+      add("Bazaar: install \"" + search.query + "\"", search.query, "", -95, [this, q = search.query] { launchInTerminal("Bazaar", {root + "/scripts/bazaar.sh", q}, "", "system-software-install"); goToTv(); });
+      auto act = [&](const char* n, std::function<void()> fn) { add(n, n, "", -5, std::move(fn)); };
+      if (session) {
+        act("Lock", [this] { lock(); });
+        act("Sleep", [this] { power("suspend"); });
+        act("Log out", [this] { startLeaving(Leave::Logout); });
+        act("Restart", [this] { startLeaving(Leave::Restart); });
+        act("Shut down", [this] { startLeaving(Leave::Shutdown); });
+      }
+    }
+    std::stable_sort(f.begin(), f.end(), [](auto& a, auto& b) { return a.score > b.score; });
+    if (f.size() > 8) f.resize(8);
+  }
+  void goToTv() {
+    if (modes.mode() == Mode::Walk) modes.press({Key::E}, true);
+  }
+  void searchKey(SDL_Scancode sc) {
+    bool shift = held[SDL_SCANCODE_LSHIFT] || held[SDL_SCANCODE_RSHIFT];
+    int n = int(search.found.size());
+    if (sc == SDL_SCANCODE_ESCAPE) { toggleSearch(); return; }
+    if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+      if (!n) return;
+      auto act = search.found[size_t(search.sel)].act;
+      toggleSearch();
+      act();
+      return;
+    }
+    if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_TAB) { if (n) search.sel = (search.sel + 1) % n; return; }
+    if (sc == SDL_SCANCODE_UP) { if (n) search.sel = (search.sel + n - 1) % n; return; }
+    if (sc == SDL_SCANCODE_BACKSPACE) {
+      while (!search.query.empty() && (search.query.back() & 0xC0) == 0x80) search.query.pop_back();
+      if (!search.query.empty()) search.query.pop_back();
+    } else {
+      SDL_Keycode kc = SDL_GetKeyFromScancode(sc, shift ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE, false);
+      if (kc < 32 || kc == 127 || (kc & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK)) || search.query.size() > 60) return;
+      char u[8];
+      *SDL_UCS4ToUTF8(kc, u) = 0;
+      search.query += u;
+    }
+    runSearch();
+  }
+
   // ---- desktop controls -------------------------------------------------------
   bool systemKey(SDL_Scancode sc) {  // work everywhere, even in a fullscreen game
     if (!session) return false;      // nested: the host desktop has these
@@ -514,6 +631,9 @@ class Cabin {
     else if (sc == SDL_SCANCODE_VOLUMEUP) volume("set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+");
     else if (sc == SDL_SCANCODE_VOLUMEDOWN) volume("set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     else if (sc == SDL_SCANCODE_MUTE) volume("set-mute @DEFAULT_AUDIO_SINK@ toggle");
+    else if (sc == SDL_SCANCODE_MEDIA_PLAY_PAUSE || sc == SDL_SCANCODE_MEDIA_PLAY || sc == SDL_SCANCODE_MEDIA_PAUSE) tray.media("PlayPause");
+    else if (sc == SDL_SCANCODE_MEDIA_NEXT_TRACK) tray.media("Next");
+    else if (sc == SDL_SCANCODE_MEDIA_PREVIOUS_TRACK) tray.media("Previous");
     else return false;
     return true;
   }
@@ -623,6 +743,7 @@ class Cabin {
       case Hit::Bazaar: launchInTerminal("Bazaar", {root + "/scripts/bazaar.sh"}); break;
       case Hit::Bench: benchMenu(); break;
       case Hit::Door: doorMenu(); break;
+      case Hit::Tray: tray.activate(size_t(look.i)); break;
       default: break;
     }
   }
@@ -636,7 +757,7 @@ class Cabin {
   // Monitor pixel -> TV plane -> Wayland window pixel.
   void pointer(float x, float y) {
     mx = x, my = y;
-    if (!modes.appHasInput() || !shown()) return;
+    if (!appInput() || !shown()) return;
     float t = std::tan(kFov / 2) * tvDistance(), a = float(w) / float(h);
     float u = .5f + (x / float(w) * 2 - 1) * a * t / kTvW;
     float v = .5f + (y / float(h) * 2 - 1) * t / kTvH;
@@ -644,6 +765,12 @@ class Cabin {
     else wl.pointerMotion(u * float(opt.tvW), v * float(opt.tvH), ms());
   }
   void button(int b, bool down) {
+    if (down) superAlone = false;
+    if (!menu.items.empty() && modes.mode() != Mode::Walk) {
+      if (down && b == 1) menuPick(menu.sel);
+      else if (down) menu.items.clear();
+      return;
+    }
     static const uint32_t map[] = {0, 0x110, 0x112, 0x111, 0x113, 0x114};  // BTN_LEFT, MIDDLE, RIGHT, SIDE, EXTRA
     if (modes.mode() == Mode::Walk) {
       if (down && b == 1) {
@@ -651,13 +778,14 @@ class Cabin {
         else if (!captured) captured = true;
         else interact();
       }
-    } else if (b < 6 && (modes.appHasInput() || !down)) {
+    } else if (b < 6 && (appInput() || !down)) {
       wl.pointerButton(map[b], down, ms());
     }
   }
   void wheel(int dx, int dy) {
-    if (modes.appHasInput()) { wl.pointerAxis(dx, dy, ms()); return; }
     if (!menu.items.empty()) { if (dy) menuMove(dy > 0 ? 1 : -1); return; }
+    if (search.open) return;
+    if (appInput()) { wl.pointerAxis(dx, dy, ms()); return; }
     if (look.kind == Hit::Tv && dy) volume(dy < 0 ? "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" : "set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     int bay = look.kind == Hit::Bay ? look.i : look.kind == Hit::Case ? int(apps[look.i].shelf) : -1;
     if (bay < 0) return;
@@ -666,7 +794,7 @@ class Cabin {
   }
 
   void syncFocus() {
-    WindowId want = modes.appHasInput() ? shown() : 0;
+    WindowId want = appInput() ? shown() : 0;
     static WindowId had = 0;
     wl.focus(want);
     static uint32_t layout = 0;
@@ -680,7 +808,7 @@ class Cabin {
 
   // Shows the app's cursor over the TV and hands the mouse to games that lock it.
   void syncCursor() {
-    bool app = modes.appHasInput(), locked = app && wl.pointerLocked();
+    bool app = appInput(), locked = app && wl.pointerLocked();
     if (wasLocked && !locked && modes.mode() != Mode::Walk) {
       if (double x, y; wl.takeCursorHint(&x, &y)) {  // back to where the game left it
         float t = std::tan(kFov / 2) * tvDistance(), a = float(w) / float(h), d = SDL_GetWindowPixelDensity(win);
@@ -728,6 +856,9 @@ class Cabin {
   }
   static V3 slotPos(int i) { return {-.62f + float(i) * .31f, .13f, -.02f}; }
 
+  // Tray icons stand on the TV bench, either side of the soundbar.
+  static V3 trayPos(int i) { return {(i < 4 ? .84f : -1.38f) + float(i % 4) * .18f, .57f, kZ0 + .34f}; }
+
   Target pick(V3 o, V3 d) const {
     Target best;
     float bt = 1e9f;
@@ -739,6 +870,7 @@ class Cabin {
     test(Hit::Bazaar, 0, {5, 1.3f, -2.8f}, {3, 2.6f, 2.4f}, 2.5f);
     test(Hit::Door, 0, {-3.9f, 1.2f, kZ1 + .1f}, {1.6f, 2.4f, .2f}, 2.5f);
     test(Hit::Bench, 0, {5.9f, 1.2f, 2.2f}, {1.2f, 1.4f, 4}, 2.5f);
+    for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) test(Hit::Tray, i, trayPos(i), {.15f, .15f, .1f}, 4.5f, .3f);
     for (int b = 0; b < kShelves; ++b) {
       test(Hit::Bay, b, {kX0 + .18f, 1.4f, kShelfZ + kBayW * (float(b) + .5f)}, {.36f, 2.6f, kBayW}, 3.2f);
       for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n)
@@ -753,10 +885,10 @@ class Cabin {
     SDL_GetWindowSizeInPixels(win, &w, &h);
     modes.tick(dt);
     bool walk = modes.mode() == Mode::Walk;
-    bool grab = ((walk && captured) || (modes.appHasInput() && wl.pointerLocked())) && SDL_GetKeyboardFocus() == win;
+    bool grab = ((walk && captured) || (appInput() && wl.pointerLocked())) && SDL_GetKeyboardFocus() == win;
     if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab);
     if (SDL_GetWindowKeyboardGrab(win) == walk) SDL_SetWindowKeyboardGrab(win, !walk);  // host shortcuts go to us
-    if (walk && menu.items.empty()) {
+    if (walk && menu.items.empty() && !search.open) {
       float f = float(held[SDL_SCANCODE_W] - held[SDL_SCANCODE_S]), s = float(held[SDL_SCANCODE_D] - held[SDL_SCANCODE_A]);
       if (float n = std::hypot(f, s); n > 0) {
         float v = (held[SDL_SCANCODE_LSHIFT] ? 4.6f : 2.6f) * dt / n, sy = std::sin(body.yaw), cy = std::cos(body.yaw);
@@ -768,6 +900,7 @@ class Cabin {
     body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
     hostKeys.poll();
     notifier.poll();
+    tray.poll();
     checkLeaving();
     syncFocus();
     syncCursor();
@@ -777,6 +910,13 @@ class Cabin {
       metrics.sample();
       paintPanel();
       paintClock();
+      checkShelf();
+      bool want = shown() && wl.keepsAwake(shown());  // a video on the TV holds off the lock screen
+      if (want != awake) {
+        if (want) SDL_DisableScreenSaver();
+        else SDL_EnableScreenSaver();
+        awake = want;
+      }
       for (int i = 0; i < SlotTable::kSlots; ++i)  // hidden apps tick at 1 Hz instead of stalling
         if (table.slots[i] && table.slots[i]->window && table.slots[i]->window != shown()) wl.frameDone(table.slots[i]->window, ms());
     }
@@ -899,6 +1039,31 @@ class Cabin {
     b(0, .54f, kZ0 + .32f, 1.3f, .09f, .12f, kBlack);
     for (float x : {-1.95f, 1.95f}) b(x, .5f, kZ0 + .3f, .26f, 1, .28f, kBlack);
     b(kTv.x, kTv.y, kTv.z, kTvW + .07f, kTvH + .07f, .12f, kBlack);
+    for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) {
+      auto& t = tray.items()[size_t(i)];
+      auto& x = trayTex[t.owner + t.path];
+      if (x.serial != t.serial) {
+        x.serial = t.serial;
+        std::error_code ec;
+        std::string p;
+        for (auto* ext : {".svg", ".png"})
+          if (!t.iconDir.empty() && p.empty() && std::filesystem::exists(t.iconDir + "/" + t.icon + ext, ec)) p = t.iconDir + "/" + t.icon + ext;
+        if (p.empty()) p = icons.find(t.icon);
+        if (p.empty() && !t.pix.empty()) r.pixels(x.tex, t.pixW, t.pixH, t.pix);
+        else r.icon(x.tex, 96, p.empty() ? icons.find("application-x-executable") : p);
+      }
+      V3 c = trayPos(i);
+      bool hot = modes.mode() == Mode::Walk && look.kind == Hit::Tray && look.i == i;
+      r.box(c, {.14f, .14f, .03f}, hot ? kOak * 1.2f : kDark);
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+      r.quad(x.tex.id, c + V3{0, 0, .017f}, {.055f, 0, 0}, {0, .055f, 0});
+      glDisable(GL_BLEND);
+    }
+    if (trayTex.size() > tray.items().size() + 32) {
+      for (auto& [k, x] : trayTex) glDeleteTextures(1, &x.tex.id);
+      trayTex.clear();
+    }
     // Sofa, rug, table
     b(0, -.345f, .1f, 3.9f, .02f, 2.9f, {.78f, .72f, .62f});
     b(0, -.1f, 1.35f, 3.8f, .42f, .8f, kSofa), b(0, .2f, 1.68f, 3.8f, .75f, .16f, kSofa);
@@ -994,7 +1159,7 @@ class Cabin {
   }
 
   std::string prompt() const {
-    if (modes.mode() != Mode::Walk) return "";
+    if (modes.mode() != Mode::Walk || search.open) return "";
     if (!captured) return "Click to look around";
     switch (look.kind) {
       case Hit::Tv: return "[E] Use TV    [F] Fullscreen    Scroll: volume";
@@ -1003,6 +1168,7 @@ class Cabin {
       case Hit::Slot: return "[E] Show " + table.slots[look.i]->name + "    [X] Close";
       case Hit::Bazaar: return "[E] Browse packages";
       case Hit::Bench: return "[E] Workbench";
+      case Hit::Tray: return look.i < int(tray.items().size()) ? "[E] " + tray.items()[size_t(look.i)].name() + "    [X] Menu" : "";
       case Hit::Door: return session ? "[E] Lock, log out or shut down" : "[E] Leave";
       default: return "";
     }
@@ -1020,11 +1186,17 @@ class Cabin {
     }
     if (auto p = prompt(); !p.empty() && menu.items.empty()) line(p, float(h) * .86f);
     if (modes.mode() == Mode::Focus && modes.blend() <= 1.f)
-      line(opt.bareF ? "Ctrl+Esc leave    F fullscreen    Ctrl+1-5 switch" : "Ctrl+Esc leave    Super+F fullscreen    Ctrl+1-5 switch", float(h) - 40 * s);
+      line(opt.bareF ? "Ctrl+Esc leave    F fullscreen    Ctrl+1-5 switch" : "Ctrl+Esc leave    Super+F fullscreen    Ctrl+1-5 switch    Super search", float(h) - 40 * s);
     std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
     float y = 24 * s;
     for (auto& t : toasts)
       if (t.always || modes.blend() < 2.f) line(t.text, y), y += 44 * s;
+    if (search.open) {
+      float top = float(h) * .24f;
+      line(search.query.empty() ? "Type to find an app" : search.query + "|", top);
+      for (size_t i = 0; i < search.found.size(); ++i)
+        line((int(i) == search.sel ? "▸  " : "") + search.found[i].label + (int(i) == search.sel ? "  ◂" : ""), top + float(i + 1) * 44 * s + 12 * s);
+    }
     if (!menu.items.empty()) {
       float top = float(h) * .5f - float(menu.items.size() + 1) * 22 * s;
       line(menu.title, top - 16 * s);
@@ -1150,6 +1322,7 @@ class Cabin {
       } else if (cmd == "press") {
         std::vector<SDL_Scancode> ks;
         for (std::string k; std::getline(arg, k, '+');) ks.push_back(named(k));
+        if (std::count(ks.begin(), ks.end(), SDL_SCANCODE_UNKNOWN)) fail("unknown key in: " + rest);
         for (auto k : ks) key(k, true);
         for (auto it = ks.rbegin(); it != ks.rend(); ++it) key(*it, false);
       } else if (cmd == "type") {
@@ -1178,6 +1351,13 @@ class Cabin {
       } else if (cmd == "state") {
         std::printf("%s\n", state().c_str());
         std::fflush(stdout);
+      } else if (cmd == "found") {  // passes when the selected search result starts with the text
+        if (!search.open || search.found.empty() || !search.found[size_t(search.sel)].label.starts_with(rest))
+          fail("search shows: " + (search.found.empty() ? "nothing" : search.found[size_t(search.sel)].label));
+      } else if (cmd == "look") {  // passes when the crosshair prompt contains the text
+        if (prompt().find(rest) == std::string::npos) fail("prompt is: " + prompt());
+      } else if (cmd == "down" || cmd == "up") {
+        button(1, cmd == "down");
       } else if (cmd == "toast") {  // passes when a toast containing the text is visible
         if (std::none_of(toasts.begin(), toasts.end(), [&](auto& t) { return t.text.find(rest) != std::string::npos; })) fail("no toast: " + rest);
       } else if (cmd == "close") {

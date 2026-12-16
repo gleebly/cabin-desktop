@@ -6,6 +6,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 typedef struct _cairo cairo_t;
 
@@ -45,6 +46,8 @@ class Renderer {
   struct Tex { GLuint id = 0; int w = 0, h = 0; };
   Tex text(const std::string& s, int px, bool pill = false);               // cached
   // iconPath: SVG or PNG, "" draws a disc. Cached.
+  void icon(Tex& t, int px, const std::string& path);                 // SVG or PNG file
+  void pixels(Tex& t, int w, int h, const std::vector<uint32_t>& argb);  // straight alpha
   Tex caseCover(const std::string& title, V3 color, const std::string& tag, const std::string& iconPath);
   void paint(Tex& t, int w, int h, const std::function<void(cairo_t*)>& f);  // creates or updates
 

@@ -17,8 +17,10 @@
 #include <set>
 #include <vector>
 
+#include "idle-inhibit-unstable-v1-server.h"
 #include "linux-dmabuf-v1-server.h"
 #include "pointer-constraints-unstable-v1-server.h"
+#include "primary-selection-unstable-v1-server.h"
 #include "relative-pointer-unstable-v1-server.h"
 #include "viewporter-server.h"
 #include "xdg-decoration-unstable-v1-server.h"
@@ -219,6 +221,26 @@ struct XdgSurface {
 struct DataSource {
   wl_resource* res = nullptr;  // null: the X11 clipboard
   std::vector<std::string> mimes;
+  Compositor* owner = nullptr;
+  uint32_t actions = 0;  // drag and drop: copy, move, ask
+};
+
+struct Offer {
+  Compositor* owner;
+  wl_resource* res;
+  DataSource* src;  // drags only; clipboard offers read the current selection
+  bool dnd;
+  bool accepted = false, dropped = false;
+  uint32_t action = 0;
+};
+
+struct Drag {
+  bool active = false;
+  wl_client* client = nullptr;
+  DataSource* src = nullptr;  // null: the app moves something within itself
+  Surface* icon = nullptr;
+  Surface* target = nullptr;
+  Offer* offer = nullptr;
 };
 
 struct RelPointer {
@@ -324,6 +346,11 @@ struct Compositor::Impl {
   size_t keymapSize = 0;
   DataSource* selection = nullptr;
   DataSource xSelection;
+  std::vector<Offer*> offers;
+  Drag drag;
+  DataSource* primary = nullptr;
+  std::vector<wl_resource*> primDevices;
+  std::map<wl_resource*, Surface*> inhibitors;
 
   Xwm xwm;
   bool xOk = false;
@@ -797,6 +824,7 @@ struct Compositor::Impl {
     if (wl_resource_get_client(s->res) != oldc)
       for (auto* d : dataDevices)
         if (wl_resource_get_client(d) == wl_resource_get_client(s->res)) sendSelection(d);
+    if (wl_resource_get_client(s->res) != oldc) each(primDevices, s, [&](wl_resource* d) { sendPrimary(d); });
     each(keyboards, s, [&](wl_resource* k) { sendEnter(k, s); });
   }
   void setPointerFocus(Surface* s, double ox, double oy) {
@@ -840,7 +868,23 @@ struct Compositor::Impl {
     if (want->lock) zwp_locked_pointer_v1_send_locked(want->res);
     else zwp_confined_pointer_v1_send_confined(want->res);
   }
+  Surface* hitTest(double x, double y, int& ox, int& oy) {
+    auto list = layout(focusWin);
+    for (auto it = list.rbegin(); it != list.rend(); ++it) {
+      double lx = x - it->x, ly = y - it->y;
+      if (!Rect{0, 0, it->s->width(), it->s->height()}.has(lx, ly)) continue;
+      if (!it->s->inputInfinite && !it->s->input.has(lx, ly)) continue;
+      ox = it->x, oy = it->y;
+      return it->s;
+    }
+    return nullptr;
+  }
   void motion(double x, double y, uint32_t ms) {
+    if (drag.active) {
+      ptrX = x, ptrY = y;
+      dragMotion(x, y, ms);
+      return;
+    }
     if (active && active->lock) return;
     if (active) {
       x = std::clamp(x, focusOffX, focusOffX + std::max(0, active->s->width() - 1));
@@ -849,18 +893,8 @@ struct Compositor::Impl {
     ptrX = x;
     ptrY = y;
     if (buttons.empty()) {  // a held button keeps the surface it was pressed on
-      auto list = layout(focusWin);
-      Surface* hit = nullptr;
       int ox = 0, oy = 0;
-      for (auto it = list.rbegin(); it != list.rend(); ++it) {
-        double lx = x - it->x, ly = y - it->y;
-        if (!Rect{0, 0, it->s->width(), it->s->height()}.has(lx, ly)) continue;
-        if (!it->s->inputInfinite && !it->s->input.has(lx, ly)) continue;
-        hit = it->s;
-        ox = it->x;
-        oy = it->y;
-        break;
-      }
+      Surface* hit = hitTest(x, y, ox, oy);
       bool same = hit == ptrFocus;
       setPointerFocus(hit, ox, oy);
       if (!same) return;  // enter carried the position
@@ -871,8 +905,14 @@ struct Compositor::Impl {
     });
   }
 
+  wl_resource* makeOffer(wl_resource* dev, DataSource* src, bool dnd);
   void sendSelection(wl_resource* dev);
   void setSelection(DataSource* n);
+  void sendPrimary(wl_resource* dev);
+  void setPrimary(DataSource* n);
+  void dragMotion(double x, double y, uint32_t ms);
+  void dragLeave();
+  void endDrag(bool dropped);
 
   // ---- setup --------------------------------------------------------------
   bool initGl(std::string* err);
@@ -914,6 +954,12 @@ struct Compositor::Impl {
   static const struct zwp_confined_pointer_v1_interface confinedImpl;
   static const struct zwp_relative_pointer_manager_v1_interface relManagerImpl;
   static const struct zwp_relative_pointer_v1_interface relPointerImpl;
+  static const struct zwp_primary_selection_source_v1_interface primSourceImpl;
+  static const struct zwp_primary_selection_offer_v1_interface primOfferImpl;
+  static const struct zwp_primary_selection_device_v1_interface primDeviceImpl;
+  static const struct zwp_primary_selection_device_manager_v1_interface primManagerImpl;
+  static const struct zwp_idle_inhibitor_v1_interface inhibitorImpl;
+  static const struct zwp_idle_inhibit_manager_v1_interface inhibitManagerImpl;
   static void constrain(wl_client* c, wl_resource* r, uint32_t id, wl_resource* sr, uint32_t lifetime, bool lock);
 
   static void surfaceGone(wl_resource* r);
@@ -988,6 +1034,9 @@ void I::surfaceGone(wl_resource* r) {
   auto* s = ud<Surface>(r);
   I* p = of(s->owner);
   if (p->preferred == s) p->preferred = nullptr;
+  if (p->drag.icon == s) p->drag.icon = nullptr;
+  if (p->drag.target == s) p->drag.target = nullptr, p->drag.offer = nullptr;
+  for (auto& [r2, is] : p->inhibitors) if (is == s) is = nullptr;
   if (p->cursorSurface == s) p->cursorSurface = nullptr, p->setCursor(Cursor::Hidden);
   if (p->active && p->active->s == s) p->active = nullptr;
   for (auto* k : p->constraints) if (k->s == s) k->s = nullptr, k->dead = true;
@@ -1293,34 +1342,72 @@ const struct wl_seat_interface I::seatImpl = {
 
 const struct wl_output_interface I::outputImpl = {.release = destroyReq};
 
-// ---- clipboard (no drag and drop) -------------------------------------------------
+// ---- clipboard, middle-click paste, drag and drop ------------------------------------------
 const struct wl_data_source_interface I::dataSourceImpl = {
     .offer = [](wl_client*, wl_resource* r, const char* m) { ud<DataSource>(r)->mimes.push_back(m); },
     .destroy = destroyReq,
-    .set_actions = [](wl_client*, wl_resource*, uint32_t) {},
+    .set_actions = [](wl_client*, wl_resource* r, uint32_t a) { ud<DataSource>(r)->actions = a; },
 };
 const struct wl_data_offer_interface I::dataOfferImpl = {
-    .accept = [](wl_client*, wl_resource*, uint32_t, const char*) {},
+    .accept =
+        [](wl_client*, wl_resource* r, uint32_t, const char* mime) {
+          auto* o = ud<Offer>(r);
+          if (!o->dnd || !o->src || o->dropped) return;
+          o->accepted = mime;
+          wl_data_source_send_target(o->src->res, mime);
+        },
     .receive =
         [](wl_client*, wl_resource* r, const char* m, int fd) {
-          I* p = I::of(OWNER(r));
-          if (p->selection == &p->xSelection) { p->xwm.requestClipboard(m, fd); return; }
-          if (p->selection) wl_data_source_send_send(p->selection->res, m, fd);
+          auto* o = ud<Offer>(r);
+          I* p = I::of(o->owner);
+          DataSource* s = o->dnd ? o->src : p->selection;
+          if (s && s == &p->xSelection) { p->xwm.requestClipboard(m, fd); return; }
+          if (s) wl_data_source_send_send(s->res, m, fd);
           ::close(fd);
         },
     .destroy = destroyReq,
-    .finish = [](wl_client*, wl_resource*) {},
-    .set_actions = [](wl_client*, wl_resource*, uint32_t, uint32_t) {},
+    .finish =
+        [](wl_client*, wl_resource* r) {
+          auto* o = ud<Offer>(r);
+          if (!o->dnd || !o->src || !o->dropped) return;
+          if (wl_resource_get_version(o->src->res) >= 3) wl_data_source_send_dnd_finished(o->src->res);
+          o->src = nullptr;
+        },
+    .set_actions =
+        [](wl_client*, wl_resource* r, uint32_t actions, uint32_t preferred) {
+          auto* o = ud<Offer>(r);
+          if (!o->dnd || !o->src) return;
+          uint32_t both = actions & o->src->actions;
+          uint32_t pick = both & preferred ? both & preferred : both & -both;  // else the lowest common one: copy
+          if (pick == o->action) return;
+          o->action = pick;
+          wl_data_offer_send_action(r, pick);
+          if (wl_resource_get_version(o->src->res) >= 3) wl_data_source_send_action(o->src->res, pick);
+        },
 };
-void I::sendSelection(wl_resource* dev) {
-  if (!selection) { wl_data_device_send_selection(dev, nullptr); return; }
-  wl_resource* o = make(wl_resource_get_client(dev), &wl_data_offer_interface, wl_resource_get_version(dev), 0);
-  if (!o) return;
-  wl_resource_set_implementation(o, &dataOfferImpl, self, nullptr);
-  wl_data_device_send_data_offer(dev, o);
-  for (auto& m : selection->mimes) wl_data_offer_send_offer(o, m.c_str());
-  wl_data_device_send_selection(dev, o);
+wl_resource* I::makeOffer(wl_resource* dev, DataSource* src, bool dnd) {
+  wl_resource* r = make(wl_resource_get_client(dev), &wl_data_offer_interface, wl_resource_get_version(dev), 0);
+  if (!r) return nullptr;
+  auto* o = new Offer{self, r, src, dnd};
+  offers.push_back(o);
+  wl_resource_set_implementation(r, &dataOfferImpl, o, [](wl_resource* x) {
+    auto* q = ud<Offer>(x);
+    I* p = I::of(q->owner);
+    if (q->dnd && q->dropped && q->src) {  // gone without finishing: old clients are done, newer ones gave up
+      bool v3 = wl_resource_get_version(q->src->res) >= 3;
+      if (v3 && wl_resource_get_version(x) >= 3) wl_data_source_send_cancelled(q->src->res);
+      else if (v3) wl_data_source_send_dnd_finished(q->src->res);
+    }
+    if (p->drag.offer == q) p->drag.offer = nullptr;
+    drop(p->offers, q);
+    delete q;
+  });
+  wl_data_device_send_data_offer(dev, r);
+  for (auto& m : src->mimes) wl_data_offer_send_offer(r, m.c_str());
+  if (dnd && wl_resource_get_version(r) >= 3) wl_data_offer_send_source_actions(r, src->actions);
+  return r;
 }
+void I::sendSelection(wl_resource* dev) { wl_data_device_send_selection(dev, selection ? makeOffer(dev, selection, false) : nullptr); }
 static void announce(I* p) {
   p->each(p->dataDevices, p->kbFocus, [&](wl_resource* d) { p->sendSelection(d); });
 }
@@ -1329,10 +1416,63 @@ void I::setSelection(DataSource* n) {
   selection = n;
   announce(this);
 }
+
+void I::dragLeave() {
+  if (drag.target) each(dataDevices, drag.target, [](wl_resource* d) { wl_data_device_send_leave(d); });
+  if (drag.offer && !drag.offer->dropped) {
+    if (drag.offer->src) wl_data_source_send_target(drag.offer->src->res, nullptr);
+    drag.offer->src = nullptr;
+  }
+  drag.offer = nullptr;
+  drag.target = nullptr;
+}
+void I::dragMotion(double x, double y, uint32_t ms) {
+  int ox = 0, oy = 0;
+  Surface* hit = hitTest(x, y, ox, oy);
+  if (hit && !drag.src && wl_resource_get_client(hit->res) != drag.client) hit = nullptr;  // private to its app
+  if (auto* r = byId(focusWin); r && drag.icon) targets[r->id].dirty = true;
+  auto lx = wl_fixed_from_double(x - ox), ly = wl_fixed_from_double(y - oy);
+  if (hit == drag.target) {
+    if (hit) each(dataDevices, hit, [&](wl_resource* d) { wl_data_device_send_motion(d, ms, lx, ly); });
+    return;
+  }
+  dragLeave();
+  drag.target = hit;
+  if (hit)
+    each(dataDevices, hit, [&](wl_resource* d) {
+      wl_resource* o = drag.src ? makeOffer(d, drag.src, true) : nullptr;
+      if (o) drag.offer = ud<Offer>(o);
+      wl_data_device_send_enter(d, serial(), hit->res, lx, ly, o);
+    });
+}
+void I::endDrag(bool dropped) {
+  if (!drag.active) return;
+  Offer* o = drag.offer;
+  bool v3 = drag.src && wl_resource_get_version(drag.src->res) >= 3;
+  bool ok = dropped && drag.target && (!drag.src || (o && o->accepted && (!v3 || wl_resource_get_version(o->res) < 3 || o->action)));
+  if (ok) {
+    if (o) o->dropped = true;
+    each(dataDevices, drag.target, [](wl_resource* d) { wl_data_device_send_drop(d); });
+    if (v3) wl_data_source_send_dnd_drop_performed(drag.src->res);
+  }
+  dragLeave();
+  if (!ok && drag.src) wl_data_source_send_cancelled(drag.src->res);
+  drag = {};
+  if (auto* r = byId(focusWin)) targets[r->id].dirty = true;
+}
+
 const struct wl_data_device_interface I::dataDeviceImpl = {
     .start_drag =
-        [](wl_client*, wl_resource*, wl_resource* src, wl_resource*, wl_resource*, uint32_t) {
-          if (src) wl_data_source_send_cancelled(src);
+        [](wl_client* c, wl_resource* r, wl_resource* src, wl_resource* origin, wl_resource* icon, uint32_t) {
+          I* p = I::of(OWNER(r));
+          bool ours = p->ptrFocus && !p->buttons.empty() && !p->drag.active && wl_resource_get_client(p->ptrFocus->res) == c && wl_resource_get_client(origin) == c;
+          if (!ours) {
+            if (src) wl_data_source_send_cancelled(src);
+            return;
+          }
+          p->drag = {true, c, src ? ud<DataSource>(src) : nullptr, icon ? ud<Surface>(icon) : nullptr};
+          p->setPointerFocus(nullptr, 0, 0);
+          p->dragMotion(p->ptrX, p->ptrY, 0);
         },
     .set_selection =
         [](wl_client* c, wl_resource* r, wl_resource* src, uint32_t) {
@@ -1344,19 +1484,22 @@ const struct wl_data_device_interface I::dataDeviceImpl = {
         },
     .release = destroyReq,
 };
-// Sources need the compositor on destroy, so it is reached via the client's manager.
-struct OwnedSource : DataSource { Compositor* owner; };
 const struct wl_data_device_manager_interface I::ddmImpl = {
     .create_data_source =
         [](wl_client* c, wl_resource* r, uint32_t id) {
           wl_resource* res = make(c, &wl_data_source_interface, wl_resource_get_version(r), id);
           if (!res) return;
-          auto* s = new OwnedSource;
+          auto* s = new DataSource;
           s->res = res;
           s->owner = OWNER(r);
-          wl_resource_set_implementation(res, &dataSourceImpl, static_cast<DataSource*>(s), [](wl_resource* x) {
-            auto* q = static_cast<OwnedSource*>(ud<DataSource>(x));
+          wl_resource_set_implementation(res, &dataSourceImpl, s, [](wl_resource* x) {
+            auto* q = ud<DataSource>(x);
             I* p = I::of(q->owner);
+            for (auto* o : p->offers) if (o->src == q) o->src = nullptr;
+            if (p->drag.src == q) {
+              p->drag.src = nullptr;
+              p->endDrag(false);
+            }
             if (p->selection == q) {
               p->selection = nullptr;
               announce(p);
@@ -1373,6 +1516,82 @@ const struct wl_data_device_manager_interface I::ddmImpl = {
           wl_resource_set_implementation(res, &dataDeviceImpl, OWNER(r), [](wl_resource* x) { drop(I::of(OWNER(x))->dataDevices, x); });
           p->dataDevices.push_back(res);
           if (p->kbFocus && wl_resource_get_client(p->kbFocus->res) == c) p->sendSelection(res);
+        },
+};
+
+// Selected text, pasted with the middle button. Wayland apps only.
+const struct zwp_primary_selection_source_v1_interface I::primSourceImpl = {
+    .offer = [](wl_client*, wl_resource* r, const char* m) { ud<DataSource>(r)->mimes.push_back(m); },
+    .destroy = destroyReq,
+};
+const struct zwp_primary_selection_offer_v1_interface I::primOfferImpl = {
+    .receive =
+        [](wl_client*, wl_resource* r, const char* m, int fd) {
+          if (auto* s = I::of(OWNER(r))->primary) zwp_primary_selection_source_v1_send_send(s->res, m, fd);
+          ::close(fd);
+        },
+    .destroy = destroyReq,
+};
+void I::sendPrimary(wl_resource* dev) {
+  wl_resource* o = primary ? make(wl_resource_get_client(dev), &zwp_primary_selection_offer_v1_interface, 1, 0) : nullptr;
+  if (o) {
+    wl_resource_set_implementation(o, &primOfferImpl, self, nullptr);
+    zwp_primary_selection_device_v1_send_data_offer(dev, o);
+    for (auto& m : primary->mimes) zwp_primary_selection_offer_v1_send_offer(o, m.c_str());
+  }
+  zwp_primary_selection_device_v1_send_selection(dev, o);
+}
+void I::setPrimary(DataSource* n) {
+  if (primary && primary != n) zwp_primary_selection_source_v1_send_cancelled(primary->res);
+  primary = n;
+  each(primDevices, kbFocus, [&](wl_resource* d) { sendPrimary(d); });
+}
+const struct zwp_primary_selection_device_v1_interface I::primDeviceImpl = {
+    .set_selection =
+        [](wl_client* c, wl_resource* r, wl_resource* src, uint32_t) {
+          I* p = I::of(OWNER(r));
+          if (p->kbFocus && wl_resource_get_client(p->kbFocus->res) == c) p->setPrimary(src ? ud<DataSource>(src) : nullptr);
+        },
+    .destroy = destroyReq,
+};
+const struct zwp_primary_selection_device_manager_v1_interface I::primManagerImpl = {
+    .create_source =
+        [](wl_client* c, wl_resource* r, uint32_t id) {
+          wl_resource* res = make(c, &zwp_primary_selection_source_v1_interface, 1, id);
+          if (!res) return;
+          auto* s = new DataSource;
+          s->res = res;
+          s->owner = OWNER(r);
+          wl_resource_set_implementation(res, &primSourceImpl, s, [](wl_resource* x) {
+            auto* q = ud<DataSource>(x);
+            I* p = I::of(q->owner);
+            if (p->primary == q) p->primary = nullptr, p->setPrimary(nullptr);
+            delete q;
+          });
+        },
+    .get_device =
+        [](wl_client* c, wl_resource* r, uint32_t id, wl_resource*) {
+          wl_resource* res = make(c, &zwp_primary_selection_device_v1_interface, 1, id);
+          if (!res) return;
+          I* p = I::of(OWNER(r));
+          wl_resource_set_implementation(res, &primDeviceImpl, OWNER(r), [](wl_resource* x) { drop(I::of(OWNER(x))->primDevices, x); });
+          p->primDevices.push_back(res);
+          if (p->kbFocus && wl_resource_get_client(p->kbFocus->res) == c) p->sendPrimary(res);
+        },
+    .destroy = destroyReq,
+};
+
+// ---- keeping the screen awake -----------------------------------------------------------------
+const struct zwp_idle_inhibitor_v1_interface I::inhibitorImpl = {.destroy = destroyReq};
+const struct zwp_idle_inhibit_manager_v1_interface I::inhibitManagerImpl = {
+    .destroy = destroyReq,
+    .create_inhibitor =
+        [](wl_client* c, wl_resource* r, uint32_t id, wl_resource* sr) {
+          wl_resource* res = make(c, &zwp_idle_inhibitor_v1_interface, 1, id);
+          if (!res) return;
+          I* p = I::of(OWNER(r));
+          p->inhibitors[res] = ud<Surface>(sr);
+          wl_resource_set_implementation(res, &inhibitorImpl, OWNER(r), [](wl_resource* x) { I::of(OWNER(x))->inhibitors.erase(x); });
         },
 };
 
@@ -1674,6 +1893,8 @@ void I::globals() {
   add(&zxdg_decoration_manager_v1_interface, 1, bindSimple<&zxdg_decoration_manager_v1_interface, &decoManagerImpl>);
   add(&zwp_pointer_constraints_v1_interface, 1, bindSimple<&zwp_pointer_constraints_v1_interface, &constraintsImpl>);
   add(&zwp_relative_pointer_manager_v1_interface, 1, bindSimple<&zwp_relative_pointer_manager_v1_interface, &relManagerImpl>);
+  add(&zwp_primary_selection_device_manager_v1_interface, 1, bindSimple<&zwp_primary_selection_device_manager_v1_interface, &primManagerImpl>);
+  add(&zwp_idle_inhibit_manager_v1_interface, 1, bindSimple<&zwp_idle_inhibit_manager_v1_interface, &inhibitManagerImpl>);
   xshell = wl_global_create(dpy, &xwayland_shell_v1_interface, 1, self, bindSimple<&xwayland_shell_v1_interface, &xshellImpl>);
   wl_display_set_global_filter(dpy, [](const wl_client* c, const wl_global* g, void* d) {
     auto* p = static_cast<I*>(d);
@@ -1836,7 +2057,9 @@ unsigned Compositor::texture(WindowId id) {
   glUseProgram(p->prog);
   glBindVertexArray(p->vao);
   glActiveTexture(GL_TEXTURE0);
-  for (auto& d : p->layout(id)) {
+  auto list = p->layout(id);
+  if (p->drag.icon && id == p->focusWin) I::placeTree(p->drag.icon, int(p->ptrX), int(p->ptrY), list);
+  for (auto& d : list) {
     Surface* s = d.s;
     float sx = 0, sy = 0, sw = 1, sh = 1;
     if (s->vp.sw > 0) {
@@ -1860,6 +2083,7 @@ unsigned Compositor::texture(WindowId id) {
 void Compositor::frameDone(WindowId id, uint32_t ms) {
   auto list = p->layout(id);
   if (p->cursorSurface && id == p->focusWin) list.push_back({p->cursorSurface, 0, 0});  // animated cursors
+  if (p->drag.icon && id == p->focusWin) I::placeTree(p->drag.icon, 0, 0, list);
   for (auto& d : list) {
     wl_resource *cb, *tmp;
     wl_resource_for_each_safe(cb, tmp, &d.s->frames) {
@@ -1887,6 +2111,7 @@ void Compositor::close(WindowId id) {
 
 void Compositor::focus(WindowId id) {
   if (id == p->focusWin) return;
+  p->endDrag(false);
   WindowId old = p->focusWin;
   p->setPointerFocus(nullptr, 0, 0);
   p->buttons.clear();
@@ -1909,6 +2134,12 @@ void Compositor::setLocks(bool caps, bool num, uint32_t layout) {
 }
 
 void Compositor::pointerMotion(double x, double y, uint32_t ms) { if (p->focusWin) p->motion(x, y, ms); }
+bool Compositor::keepsAwake(WindowId id) const {
+  auto list = p->layout(id);
+  for (auto& [r, s] : p->inhibitors)
+    for (auto& d : list) if (d.s == s) return true;
+  return false;
+}
 void Compositor::pointerLeave() { if (p->buttons.empty()) p->setPointerFocus(nullptr, 0, 0); }
 
 void Compositor::pointerButton(uint32_t b, bool down, uint32_t ms) {
@@ -1933,6 +2164,9 @@ void Compositor::pointerButton(uint32_t b, bool down, uint32_t ms) {
       p->refocus();
     }
   } else if (!p->buttons.erase(b)) {
+    return;
+  } else if (p->drag.active) {
+    if (p->buttons.empty()) p->endDrag(true), p->motion(p->ptrX, p->ptrY, ms);
     return;
   }
   p->each(p->pointers, p->ptrFocus, [&](wl_resource* r) {

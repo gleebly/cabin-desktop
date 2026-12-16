@@ -19,6 +19,7 @@ bool parseDesktopFile(const std::string& text, const std::string& locale, const 
 // Expands Exec into argv per the Desktop Entry spec; no shell involved. Empty if malformed.
 std::vector<std::string> execToArgv(const DesktopApp&);
 std::vector<DesktopApp> scanDesktopApps();
+std::string desktopDirsStamp();  // changes when apps are installed or removed
 std::string findProgram(const std::string& name);  // PATH lookup, "" if absent
 
 }  // namespace cabin

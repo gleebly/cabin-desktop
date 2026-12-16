@@ -2,6 +2,7 @@
 
 #include "desktop.h"
 #include "modes.h"
+#include "search.h"
 #include "slots.h"
 
 using namespace cabin;
@@ -75,6 +76,13 @@ int main() {
   lit.press(e, true);
   settle(lit);
   CHECK(lit.press(f, true) == Verdict::Consumed && lit.mode() == Mode::Full);
+
+  // Search
+  CHECK(matchScore("fire", "Firefox", "") > matchScore("fire", "Campfire", ""));
+  CHECK(matchScore("mon", "System Monitor", "") > matchScore("mon", "Lemonade", ""));
+  CHECK(matchScore("sm", "System Monitor", "") > 0 && matchScore("sm", "Firefox", "") == 0);
+  CHECK(matchScore("browse", "Firefox", "Browse the web") > 0 && matchScore("b", "Firefox", "Browse the web") == 0);
+  CHECK(matchScore("firefox", "Firefox", "") > matchScore("firefox", "Firefox Nightly", ""));
 
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails != 0;

@@ -21,17 +21,19 @@ To try it in a window of your current desktop first: `scripts/run.sh`
 | TV | `E` to use it, `F` to go straight to fullscreen, scroll for volume |
 | Front door | `E` to lock, sleep, log out, restart or shut down |
 | Workbench | `E` for a terminal, system monitor, network or settings |
-| Bazaar | `E` to search and install packages |
+| Bazaar | `E` to search, install, update and remove packages |
+| TV bench | Background apps show their tray icons here: `E` opens one, `X` shows its menu |
 | Using the TV | `Ctrl+1`-`5` switch app, `Super+F` fullscreen, `Ctrl+Esc` stand up |
-| Anywhere | `Super+L` locks; volume keys work |
+| Anywhere | Tap `Super` and type to find an app, switch to one, or shut down (`/` also works while walking) |
+| Anywhere | `Super+L` locks; volume and media keys work |
 
 `--bare-f` makes plain `F` toggle fullscreen while using the TV. Apps then never
-receive the letter f, which is why it is not the default.
+receive the letter f, which is why it is not the default. `Super` always belongs to Cabin.
 
 - [Architecture](docs/ARCHITECTURE.md): data flow, state machine, Approach A against B
 - [Roadmap](docs/ROADMAP.md): what is done, what is next, known gaps
 - [CachyOS setup](docs/SETUP.md): packages, environment, portals
 
 Tests: `make test` for logic, and `make e2e` for everything else with real apps:
-Wayland and X11 windows, game input, clipboard, and the whole login session in a
-virtual KWin. They run offscreen and never touch your own session.
+Wayland and X11 windows, game input, clipboard, search, tray, the Bazaar with a
+stand-in pacman, and the whole login session in a virtual KWin. They run offscreen and never touch your own session.

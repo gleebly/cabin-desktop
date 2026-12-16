@@ -56,6 +56,12 @@ Read by Cabin:
 
 The keyboard layout is taken from KWin, or from the desktop outside.
 
+## Programs that start with the session
+
+Entries in `~/.config/autostart` and `/etc/xdg/autostart` start with Cabin, through
+systemd's `xdg-desktop-autostart.target`. Entries meant only for KDE are skipped. To
+keep one out of Cabin, add `NotShowIn=Cabin;` to a copy in `~/.config/autostart`.
+
 ## Portals
 
 The install adds `cabin-portals.conf`, which selects the GTK file picker. Not yet
