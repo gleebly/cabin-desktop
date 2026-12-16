@@ -34,6 +34,7 @@ extern char** environ;
 namespace {
 
 // Room layout in metres: x right, y up, -z towards the TV wall.
+constexpr float kLook = .0022f;  // radians per unit of mouse movement
 constexpr float kX0 = -6.5f, kX1 = 6.5f, kZ0 = -4, kZ1 = 4.2f, kCeil = 2.9f, kFov = 1.1f;
 constexpr float kTvW = 2.8f, kTvH = kTvW * 9 / 16;
 constexpr V3 kTv{0, 1.72f, kZ0 + 0.16f};
@@ -191,6 +192,8 @@ class Cabin {
   bool held[SDL_SCANCODE_COUNT] = {};
   bool captured = true, quit = false;
   float mx = 0, my = 0;
+  SDL_FPoint lastAt{-1, -1};  // pointer position while it is not locked
+  double lastMove = 0;
   Target look;
   int exitCode = 0;
 
@@ -276,6 +279,7 @@ class Cabin {
       pango_cairo_show_layout(c, l);
       g_object_unref(l);
     });
+    if (opt.script.empty()) say("Look with the mouse or arrow keys, walk with WASD. Tap Super to find apps" + std::string(session ? ", lock or log out" : ""), 15);
     if (!opt.script.empty()) {
       std::ifstream f(opt.script);
       if (!f) { fail("cannot open script " + opt.script); return false; }
@@ -488,21 +492,44 @@ class Cabin {
       case SDL_EVENT_KEY_UP:
         if (!e.key.repeat) key(e.key.scancode, e.key.down);  // clients do their own repeat
         break;
-      case SDL_EVENT_MOUSE_MOTION:
+      case SDL_EVENT_MOUSE_MOTION: {
+        float dx = e.motion.xrel, dy = e.motion.yrel;
+        if (SDL_GetWindowRelativeMouseMode(win)) lastAt = {-1, -1};
+        else {
+          dx = lastAt.x < 0 ? 0 : e.motion.x - lastAt.x, dy = lastAt.x < 0 ? 0 : e.motion.y - lastAt.y;
+          lastAt = {e.motion.x, e.motion.y};
+        }
+        lastMove = now();
         if (modes.mode() == Mode::Walk) {
-          if (captured) turn(e.motion.xrel * .0022f, -e.motion.yrel * .0022f);
+          if (captured) turn(dx * kLook, -dy * kLook);
         } else if (appInput()) {
-          wl.pointerRelative(e.motion.xrel, e.motion.yrel, ms());
+          wl.pointerRelative(dx, dy, ms());
           if (!wl.pointerLocked()) pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
         } else {
           pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
         }
         break;
+      }
       case SDL_EVENT_MOUSE_BUTTON_DOWN:
       case SDL_EVENT_MOUSE_BUTTON_UP: button(e.button.button, e.button.down); break;
       case SDL_EVENT_MOUSE_WHEEL: wheel(e.wheel.integer_x, -e.wheel.integer_y); break;
       default: break;
     }
+  }
+  // A pointer that only has positions stops at the screen edge. Keep turning while it
+  // rests there, but not forever: it may have left for another window or machine.
+  void edgeTurn(float dt) {
+    if (!hostKeys.positionsOnly() || lastAt.x < 0 || SDL_GetKeyboardFocus() != win || now() - lastMove > 4) return;
+    int ww, wh;
+    SDL_GetWindowSize(win, &ww, &wh);
+    auto push = [](float p, float size) {
+      float m = size * .07f;
+      return p < m ? (p - m) / m : p > size - m ? (p - size + m) / m : 0.f;
+    };
+    float px = push(lastAt.x, float(ww)), py = push(lastAt.y, float(wh));
+    if (!px && !py) return;
+    if (modes.mode() == Mode::Walk) turn(px * 2.2f * dt, -py * 1.2f * dt);
+    else wl.pointerRelative(px * 1000 * dt, py * 550 * dt, ms());
   }
   void turn(float dy, float dp) {
     body.yaw += dy;
@@ -820,6 +847,7 @@ class Cabin {
     wasLocked = locked;
     const Cursor& c = wl.cursor();
     Cursor::Kind kind = app ? c.kind : Cursor::Default;
+    if (locked || (modes.mode() == Mode::Walk && captured)) kind = Cursor::Hidden;  // not always locked for real, see canLock()
     if (kind == Cursor::Image && (c.serial != cursorSerial || !appCursor)) {
       std::vector<uint32_t> px = c.argb;
       for (auto& p : px)  // SDL wants straight alpha
@@ -885,8 +913,10 @@ class Cabin {
     SDL_GetWindowSizeInPixels(win, &w, &h);
     modes.tick(dt);
     bool walk = modes.mode() == Mode::Walk;
-    bool grab = ((walk && captured) || (appInput() && wl.pointerLocked())) && SDL_GetKeyboardFocus() == win;
-    if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab);
+    bool steer = (walk && captured) || (appInput() && wl.pointerLocked());  // movement matters, not position
+    bool grab = steer && hostKeys.canLock() && SDL_GetKeyboardFocus() == win;
+    if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab), lastAt = {-1, -1};
+    if (steer && menu.items.empty() && !search.open) edgeTurn(dt);
     if (SDL_GetWindowKeyboardGrab(win) == walk) SDL_SetWindowKeyboardGrab(win, !walk);  // host shortcuts go to us
     if (walk && menu.items.empty() && !search.open) {
       float f = float(held[SDL_SCANCODE_W] - held[SDL_SCANCODE_S]), s = float(held[SDL_SCANCODE_D] - held[SDL_SCANCODE_A]);
@@ -895,6 +925,8 @@ class Cabin {
         tryMove((sy * f + cy * s) * v, 0);  // one axis at a time slides along walls
         tryMove(0, (-cy * f + sy * s) * v);
       }
+      float lx = float(held[SDL_SCANCODE_RIGHT] - held[SDL_SCANCODE_LEFT]), ly = float(held[SDL_SCANCODE_UP] - held[SDL_SCANCODE_DOWN]);
+      turn(lx * 2 * dt, ly * 1.2f * dt);
       look = pick(body.pos, body.forward());
     }
     body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
@@ -1160,7 +1192,7 @@ class Cabin {
 
   std::string prompt() const {
     if (modes.mode() != Mode::Walk || search.open) return "";
-    if (!captured) return "Click to look around";
+    if (!captured) return "Click to look around, or use the arrow keys";
     switch (look.kind) {
       case Hit::Tv: return "[E] Use TV    [F] Fullscreen    Scroll: volume";
       case Hit::Case: return "[E] Start " + apps[look.i].name;
@@ -1319,12 +1351,18 @@ class Cabin {
         arg >> body.pos.x >> body.pos.z >> body.yaw >> body.pitch;
         body.pos.y = 1.65f + floorAt(body.pos.x, body.pos.z);
         look = pick(body.pos, body.forward());
+      } else if (cmd == "yaw") {  // passes when we look in a direction between the two
+        float lo, hi;
+        arg >> lo >> hi;
+        if (body.yaw < lo || body.yaw > hi) fail("yaw is " + std::to_string(body.yaw) + ", not " + rest);
       } else if (cmd == "press") {
         std::vector<SDL_Scancode> ks;
         for (std::string k; std::getline(arg, k, '+');) ks.push_back(named(k));
         if (std::count(ks.begin(), ks.end(), SDL_SCANCODE_UNKNOWN)) fail("unknown key in: " + rest);
         for (auto k : ks) key(k, true);
         for (auto it = ks.rbegin(); it != ks.rend(); ++it) key(*it, false);
+      } else if (cmd == "hold" || cmd == "release") {
+        key(named(rest), cmd == "hold");
       } else if (cmd == "type") {
         for (char c : rest) {
           SDL_Keymod m = 0;

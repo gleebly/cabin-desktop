@@ -69,6 +69,10 @@ tested in a real login. Screen sharing does not work yet.
 
 ## Troubleshooting
 
+- **Looking around in a virtual machine**: the default "tablet" pointer reports positions
+  rather than movement. Cabin then steers by position, and keeps turning for up to 4 s
+  while the pointer rests at a screen edge. Passing a USB mouse through to the machine
+  gives normal mouse look, which is better for games. Arrow keys always work.
 - **An app never appears**: Cabin says so 3 s after it exits. In a window,
   the usual cause is a copy already running outside.
 - **`dmabuf off` at startup**: GL is running in software. Check `eglinfo -B`.

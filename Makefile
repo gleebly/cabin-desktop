@@ -18,6 +18,9 @@ $(B):
 	mkdir -p $@
 $(B)/%-server.h: protocols/%.xml | $(B)
 	wayland-scanner server-header $< $@
+$(B)/%-client.h: protocols/%.xml | $(B)
+	wayland-scanner client-header $< $@
+$(B)/hostkeys.o: $(B)/relative-pointer-unstable-v1-client.h
 $(B)/%.c: protocols/%.xml | $(B)
 	wayland-scanner private-code $< $@
 $(PO): $(B)/%.o: $(B)/%.c
@@ -37,10 +40,15 @@ $(B)/testclient: tests/testclient.c | $(B)
 	$(CC) -O1 -g -Wall -Wextra $< -o $@ $(shell pkg-config --cflags --libs sdl3)
 $(B)/fakeservices: tests/fakeservices.c | $(B)
 	$(CC) -O1 -g -Wall -Wextra $< -o $@ $(shell pkg-config --cflags --libs libsystemd)
-e2e: $(B)/cabin $(B)/testclient $(B)/fakeservices
+$(B)/fakemouse: tests/fakemouse.c tests/fake-input.xml | $(B)
+	wayland-scanner client-header tests/fake-input.xml $(B)/fake-input-client.h
+	wayland-scanner private-code tests/fake-input.xml $(B)/fake-input.c
+	$(CC) -O1 -g -Wall -Wextra -I$(B) $< $(B)/fake-input.c -o $@ $(shell pkg-config --cflags --libs wayland-client)
+e2e: $(B)/cabin $(B)/testclient $(B)/fakeservices $(B)/fakemouse
 	scripts/e2e.sh
 	scripts/e2e-x11.sh
 	scripts/e2e-session.sh
+	scripts/e2e-mouse.sh
 	scripts/e2e-desktop.sh
 clean:
 	rm -rf $(B)

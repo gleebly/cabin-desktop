@@ -15,7 +15,7 @@ To try it in a window of your current desktop first: `scripts/run.sh`
 
 | Where | Keys |
 |---|---|
-| Walking | `WASD`, mouse, `Shift` to run, `E` or click to interact, `Esc` frees the mouse |
+| Walking | `WASD`, mouse or arrow keys to look, `Shift` to run, `E` or click to interact, `Esc` frees the mouse |
 | Shelf | Scroll to page through a full category |
 | Coffee table | `E` puts that app on the TV, `X` closes it |
 | TV | `E` to use it, `F` to go straight to fullscreen, scroll for volume |

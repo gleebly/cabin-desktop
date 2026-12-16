@@ -6,7 +6,7 @@
 | Wayland apps on the TV | Done: Firefox, Alacritty, Konsole, KWrite |
 | X11 apps and games | Done: Firefox on X11, OpenGL, Vulkan, SDL. Steam and Proton not tried yet |
 | Walk / Focus / Fullscreen | Done |
-| Login session: power, lock, volume, notifications, password prompts | Tested in a virtual KWin, not yet from a real login |
+| Login session: power, lock, volume, notifications, password prompts | Tested in a virtual KWin, first real login on 2026-12-16 started, but could not look around with a VM pointer (fixed since) |
 | Search, tray icons and menus, media keys, shelf that updates itself | Done, tested with stand-in apps |
 | Drag and drop, middle-click paste | Done between Wayland apps, not to or from X11 apps. Dragging tested inside Firefox only |
 | Programs that start with the session | Wired up through systemd, not yet run in a real login |
