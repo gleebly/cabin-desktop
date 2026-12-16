@@ -92,7 +92,7 @@ press MediaPlayPause
 press MediaTrackNext
 wait 400
 press /
-type chat
+type chatterb
 found Chatterbox
 press Escape
 press X
@@ -101,9 +101,9 @@ press Up
 press Return
 wait 600
 press /
-type chat
+type chatterb
 wait 100
-found Bazaar: install "chat"
+found Bazaar: install "chatterb"
 press Escape
 # Bazaar, started from search: a panel, so no window opens
 press super

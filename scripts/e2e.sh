@@ -80,7 +80,7 @@ until slots=4
 state
 quit
 S
-SDL_VIDEO_DRIVER=offscreen timeout 120 "$bin" --script "$out/script"
+SHELL=/bin/bash SDL_VIDEO_DRIVER=offscreen timeout 120 "$bin" --script "$out/script"  # the typed commands are for bash
 check() { [[ $(cat "$out/$1" 2>/dev/null) == $2 ]] && echo "ok   $3" || { echo "FAIL $3 (got: $(cat "$out/$1" 2>&1))"; exit 1; }; }
 check typed "fF1" "typed text reaches the app, including f and 1"
 check typed-full "full" "typing works in fullscreen"

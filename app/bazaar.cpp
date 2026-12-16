@@ -2,9 +2,10 @@
 
 #include <fcntl.h>
 #include <pango/pangocairo.h>
-#include <pty.h>
 #include <spawn.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -150,16 +151,34 @@ void Bazaar::run() {
   for (auto& s : a) ap.push_back(s.data());
   for (auto& s : env) ep.push_back(s.data());
   ap.push_back(nullptr), ep.push_back(nullptr);
+  // Spawned, not forked: a forked child leaves the GPU only once its queue is empty, which
+  // may never be while we go on drawing. Spawning holds us still until it has left.
   winsize ws{24, 110, 0, 0};
-  int fd;
-  pid_t pid = forkpty(&fd, nullptr, nullptr, &ws);
-  if (pid == 0) {
-    for (int s : {SIGINT, SIGTERM, SIGPIPE, SIGCHLD, SIGHUP}) signal(s, SIG_DFL);
-    execve(ap[0], ap.data(), ep.data());
-    _exit(127);
+  int fd = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC), err = 0;
+  char tty[64];
+  if (fd < 0 || grantpt(fd) || unlockpt(fd) || (err = ptsname_r(fd, tty, sizeof tty))) err = err ? err : errno;
+  pid_t pid = 0;
+  if (!err) {
+    ioctl(fd, TIOCSWINSZ, &ws);
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t at;
+    posix_spawn_file_actions_init(&fa), posix_spawnattr_init(&at);
+    posix_spawn_file_actions_addopen(&fa, 0, tty, O_RDWR, 0);  // first terminal of a new session: its controlling one
+    posix_spawn_file_actions_adddup2(&fa, 0, 1), posix_spawn_file_actions_adddup2(&fa, 0, 2);
+    sigset_t def;
+    sigemptyset(&def);
+    for (int s : {SIGINT, SIGTERM, SIGPIPE, SIGCHLD, SIGHUP}) sigaddset(&def, s);
+    posix_spawnattr_setsigdefault(&at, &def);
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF);
+    err = posix_spawn(&pid, ap[0], &fa, &at, ap.data(), ep.data());
+    posix_spawn_file_actions_destroy(&fa), posix_spawnattr_destroy(&at);
   }
-  if (pid < 0) { job_.stage = "Could not start", job_.trouble = strerror(errno), step_ = Step::Done; return; }
-  fcntl(fd, F_SETFL, O_NONBLOCK), fcntl(fd, F_SETFD, FD_CLOEXEC);
+  if (err) {
+    if (fd >= 0) ::close(fd);
+    job_.stage = "Could not start", job_.trouble = strerror(err), step_ = Step::Done;
+    return;
+  }
+  fcntl(fd, F_SETFL, O_NONBLOCK);
   job_.pid = pid, job_.fd = fd;
   step_ = Step::Browse;
   dirty_ = true;
