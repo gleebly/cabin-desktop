@@ -47,6 +47,29 @@ wait 2500
 pictures 0 100000
 wait 1000
 pictures 10 35
+# The patio door: shut it holds you back, open you can walk out, and it does not close on you
+stand -3.6 -3 0 0
+wait 100
+look Open the door
+hold W
+wait 800
+deep -3.85 -3.7
+press E
+wait 1500
+release W
+deep -7.3 -5
+stand -3.6 -4.3 3.14 0
+press E
+wait 100
+toast standing in the doorway
+stand -3.6 -5.5 3.14 0
+wait 100
+press E
+wait 900
+hold W
+wait 900
+release W
+deep -4.6 -4.4
 # Five slots, then two waiting; the waiting ones must not have started
 run alacritty
 run alacritty

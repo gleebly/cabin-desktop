@@ -28,7 +28,7 @@ class Scene {
     bool wide = false;  // the picture for all monitors, kept apart from the one for the middle monitor only
   };
   void begin(const View& v);
-  enum Look { Lit, Glow, Screen };
+  enum Look { Lit, Glow, Screen, Glass };  // Glass: no texture, and last, as it lies over the rest
   // right/up are half extents; texture row 0 is the top edge.
   void picture(GLuint tex, V3 center, V3 right, V3 up, Look look, V3 gain = {1, 1, 1});  // gain tints; for Glow it is the brightness on screen
   void end();

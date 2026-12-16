@@ -320,8 +320,10 @@ void Scene::picture(GLuint tex, V3 c, V3 r, V3 u, Look look, V3 gain) {
   glUniform1i(uPic_[3], look), glUniform3f(uPic_[4], gain.x, gain.y, gain.z);
   if (look == Screen) glDisable(GL_BLEND);
   else glEnable(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  glDepthMask(look != Glass);  // contact shadows and reflections belong to what is behind it
   glBindTexture(GL_TEXTURE_2D, tex);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDepthMask(GL_TRUE);
 }
 
 void Scene::pass(GLuint prog, GLuint fbo, int w, int h) {

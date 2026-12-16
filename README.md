@@ -57,6 +57,7 @@ young: keep another desktop installed next to it.
 | Shelf | Scroll to page through a full category |
 | Coffee table | `E` puts that app on the TV, `X` closes it |
 | TV | `E` to use it, `F` to go straight to fullscreen, scroll for volume |
+| Patio door | `E` opens and closes it |
 | Front door | `E` to lock, sleep, log out, restart or shut down |
 | Workbench | `E` for a terminal, system monitor, network or settings |
 | Bazaar | `E` opens the shop: type to search, `Enter` installs or opens, `Del` removes, `Tab` for installed programs and updates, or use the mouse |

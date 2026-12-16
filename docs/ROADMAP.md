@@ -30,4 +30,4 @@
 ## Differences from the floor plan image
 
 The image shows INTERNET and OFFICE twice; the room has one shelf for each of the
-six categories in the brief. The patio does nothing yet.
+six categories in the brief. The patio has a door that opens, and nothing to do yet.

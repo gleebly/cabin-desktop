@@ -103,10 +103,10 @@ void shell(Mesh& m) {
   skirtZ(kZ0 + .012f, kX0, -5.35f), skirtZ(kZ0 + .012f, -3.05f, -2.75f), skirtZ(kZ0 + .012f, 2.75f, 3.5f), skirtZ(kZ1 - .012f, kX0, -4.75f), skirtZ(kZ1 - .012f, -3.05f, kX1);
   b(kX1 - .012f, .055f, -.7f, .025f, .11f, 1.7f, kTrim);
 
-  // Sliding doors: one leaf stands open in front of the other
-  for (float x : {-5.27f, -4.17f, -3.13f}) b(x, 1.15f, kZ0 - .12f, .07f, 2.3f, .09f, kIron, kSatin);
-  b(-4.2f, 2.27f, kZ0 - .12f, 2.2f, .07f, .09f, kIron, kSatin), b(-4.2f, .012f, kZ0 - .12f, 2.2f, .03f, .12f, kIron, kSatin);
-  b(-4.24f, 1.05f, kZ0 - .06f, .02f, .3f, .03f, kSteel, kSatin);
+  // Patio door: the frame with its two tracks, and the panel that stays. arrange() adds the other.
+  for (float x : {-5.285f, -3.115f}) b(x, 1.15f, kPatio.z, .035f, 2.3f, .15f, kIron, kSatin);
+  b(-4.2f, 2.285f, kPatio.z, 2.2f, .04f, .15f, kIron, kSatin), b(-4.2f, .008f, kPatio.z, 2.2f, .022f, .15f, kIron, kSatin);
+  patioLeaf(m, leafAt(1) - V3{.04f, 0, .065f});
   b(-4.2f, 2.58f, kZ0 + .02f, .76f, .40f, .05f, kIron, kSatin, .012f);  // clock
 
   // Entrance: frame, open door, doormat
@@ -117,6 +117,22 @@ void shell(Mesh& m) {
   m.tube({-4.73f, 1.05f, kZ1 + 1.48f}, {-4.67f, 1.05f, kZ1 + 1.48f}, .012f, .012f, kSteel, kSatin), m.ball({-4.65f, 1.05f, kZ1 + 1.48f}, {.03f, .03f, .03f}, {.85f, .72f, .45f}, kSatin);
   b(-3.9f, .008f, 3.55f, 1.4f, .02f, .8f, {.30f, .25f, .18f}, kRug), b(-3.9f, .012f, 3.55f, 1.28f, .02f, .68f, {.69f, .52f, .33f}, kRug);
 }
+
+}  // namespace
+
+V3 leafAt(float slid) { return {-3.68f - .99f * slid, 1.145f, kPatio.z + .033f}; }
+Solid leafSolid(float slid) {
+  V3 c = leafAt(slid);
+  return {c.x - kLeafW / 2, kZ0 - .2f, c.x + kLeafW / 2, kZ0 - .04f};
+}
+void patioLeaf(Mesh& m, V3 c) {  // slim iron round a sheet of glass, which Scene::Glass draws
+  constexpr float s = .065f, d = .05f;
+  for (float x : {-1.f, 1.f}) m.box(c + V3{x * (kLeafW - s) / 2, 0, 0}, {s, kLeafH, d}, kIron, kSatin, .006f);
+  m.box(c + V3{0, (kLeafH - s) / 2, 0}, {kLeafW - s, s, d}, kIron, kSatin, .006f), m.box(c - V3{0, (kLeafH - .12f) / 2, 0}, {kLeafW - s, .12f, d}, kIron, kSatin, .006f);
+  m.box(c - V3{0, .28f, 0}, {kLeafW - s, .03f, .03f}, kIron, kSatin, .004f);
+}
+
+namespace {
 
 void outdoors(Mesh& m) {
   Dice d{77};
@@ -493,7 +509,11 @@ void frontWall(Mesh& m) {  // pictures, coats and a side table between the door 
 }  // namespace
 
 const std::vector<Solid>& solids() {
+  static const Solid still = leafSolid(1);
   static const std::vector<Solid> s = {
+      still,                                                                // the patio door's fixed panel
+      {-5.15f, -7.3f, -3.55f, -6.9f}, {-2.6f, -7.1f, -2, -6.5f},            // patio bench, planter
+      {-4.82f, kZ1 + .2f, -4.7f, kZ1 + 1.6f},                               // front door, standing open
       {kX0, kShelfZ - .1f, kShelfX + .05f, kShelfZ + kBayW * kBays + .1f},  // shelf
       {-1.75f, kZ0, 1.75f, kZ0 + .5f},                                      // TV stand
       {3.5f, kZ0, kX1, -1.55f},                                             // bazaar

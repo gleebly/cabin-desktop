@@ -54,7 +54,7 @@ constexpr uint8_t kHid[232] = {
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     29,42,56,125,97,54,100,126};
 
-enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray, Sofa };
+enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray, Sofa, Patio };
 enum class Leave { None, Logout, Restart, Shutdown };
 struct Target { Hit kind = Hit::None; int i = 0; float t = 0; };
 
@@ -199,6 +199,8 @@ class Cabin {
 
   // On the sofa. Moving there and back takes a moment.
   bool seated = false;
+  bool patioOpen = false;
+  float slid = 0;  // how far the patio door is open
   struct { V3 from, to; float yaw = 0, pitch = 0, t = 1; } glide;
   std::vector<pid_t> helpers;       // password prompt agent
   std::vector<WindowId> sysWins;    // its windows, shown on the TV above any app
@@ -959,6 +961,10 @@ class Cabin {
       case Hit::Sofa: sitDown(); break;
       case Hit::Bench: benchMenu(); break;
       case Hit::Door: doorMenu(); break;
+      case Hit::Patio:
+        if (patioOpen && inWay()) say("You are standing in the doorway", 2);
+        else patioOpen = !patioOpen;
+        break;
       case Hit::Tray: tray.activate(size_t(look.i)); break;
       default: break;
     }
@@ -1135,6 +1141,18 @@ class Cabin {
   // Tray icons stand on the TV bench, either side of the soundbar.
   static V3 trayPos(int i) { return {(i < 4 ? .84f : -1.38f) + float(i % 4) * .18f, .57f, kZ0 + .34f}; }
 
+  // What you cannot walk through. R: how far to stay away.
+  static bool hits(const Solid& s, float x, float z) {
+    constexpr float R = .25f;
+    return x > s.x0 - R && x < s.x1 + R && z > s.z0 - R && z < s.z1 + R;
+  }
+  bool inWay() const { return hits(leafSolid(0), body.pos.x, body.pos.z); }
+  void slideDoor(float dt) {
+    if (slid == float(patioOpen)) return;
+    if (!patioOpen && inWay()) patioOpen = true;  // it never closes on you
+    slid = patioOpen ? std::min(1.f, slid + dt / .7f) : std::max(0.f, slid - dt / .7f);
+  }
+
   Target pick(V3 o, V3 d) const {
     Target best;
     float bt = 1e9f;
@@ -1145,6 +1163,7 @@ class Cabin {
     test(Hit::Tv, 0, kTv, {kTvW + .1f, kTvH + .1f, .12f}, 7);
     test(Hit::Bazaar, 0, {5, 1.3f, -2.8f}, {3, 2.6f, 2.4f}, 2.5f);
     test(Hit::Door, 0, {-3.9f, 1.2f, kZ1 + .1f}, {1.6f, 2.4f, .2f}, 2.5f);
+    test(Hit::Patio, 0, kPatio, {2.2f, 2.3f, .1f}, 2.5f);
     if (!seated) test(Hit::Sofa, 0, {0, .15f, 1.40f}, {3.9f, 1, .80f}, 2.8f, -9), test(Hit::Sofa, 1, {-1.6f, .15f, .35f}, {.75f, 1, 1.3f}, 2.8f, -9);  // only if nothing else is meant
     test(Hit::Bench, 0, {5.9f, 1.2f, 2.2f}, {1.2f, 1.4f, 4}, 2.5f);
     for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) test(Hit::Tray, i, trayPos(i), {.15f, .15f, .1f}, 4.5f, .3f);
@@ -1187,6 +1206,7 @@ class Cabin {
       body.pos = mix(glide.from, glide.to, is);
       turn(glide.yaw * (is - was), glide.pitch * (is - was));
     }
+    slideDoor(dt);
     if (walk && !panelOpen()) {
       float f = float(held[SDL_SCANCODE_W] - held[SDL_SCANCODE_S]), s = float(held[SDL_SCANCODE_D] - held[SDL_SCANCODE_A]);
       if (float n = std::hypot(f, s); n > 0 && !seated && glide.t >= 1) {
@@ -1228,8 +1248,8 @@ class Cabin {
     constexpr float R = .25f;
     float x = std::clamp(body.pos.x + dx, kX0 + R, kX1 - R), z = std::clamp(body.pos.z + dz, -7.2f, 6.2f);
     if (z < kZ0 || z > kZ1) x = std::clamp(x, -5.6f, -2.8f);  // patio deck and porch
-    for (auto& s : solids())
-      if (x > s.x0 - R && x < s.x1 + R && z > s.z0 - R && z < s.z1 + R) return;
+    if (hits(leafSolid(smooth(0, 1, slid)), x, z)) return;
+    for (auto& s : solids()) if (hits(s, x, z)) return;
     body.pos.x = x, body.pos.z = z;
   }
 
@@ -1495,7 +1515,9 @@ class Cabin {
     for (auto& s : table.slots) mixIn(s ? std::hash<std::string>{}(s->name) : 0);
     mixIn(table.waiting.size()), mixIn(size_t(table.active + 1)), mixIn(tray.items().size());
     for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(flown(i) < 1);
+    mixIn(size_t(slid * 8));  // a sliding door takes its shadow along in a few steps
     size_t shape = key;
+    mixIn(size_t(slid * 1000));
     for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(size_t(flown(i) * 1000));
     mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
     if (key == movingKey) return;
@@ -1529,6 +1551,11 @@ class Cabin {
     for (size_t i = 0; i < std::min<size_t>(table.waiting.size(), 8); ++i)  // the waiting pile
       moving.at({.2f, .1f + float(i) * .023f, -.42f}, .12f * float(i % 3) - .1f), moving.box({}, {.31f, .02f, .2f}, hashColor(table.waiting[i].name) * .7f, kGloss, .004f);
     moving.at({});
+    patioLeaf(moving, leafAt(smooth(0, 1, slid)));
+    for (float z : {-.034f, .034f}) {  // handles
+      V3 c = leafAt(smooth(0, 1, slid)) + V3{kLeafW / 2 - .033f, -.1f, z};
+      moving.box(c, {.022f, .30f, .018f}, {.80f, .79f, .76f}, kSatin, .006f);
+    }
     for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) {
       V3 c = trayPos(i);
       moving.box(c, {.15f, .15f, .024f}, kOak, kWood, .012f), moving.box(c + V3{0, -.06f, -.03f}, {.09f, .02f, .06f}, kDark, kWood);
@@ -1618,6 +1645,9 @@ class Cabin {
       for (auto& [k, x] : trayTex) glDeleteTextures(1, &x.tex.id);
       trayTex.clear();
     }
+    V3 still = leafAt(1) - V3{.04f, 0, .065f}, leaf = leafAt(smooth(0, 1, slid));
+    if (bool out = body.pos.z < kPatio.z; out) std::swap(still, leaf);  // the farther one first
+    for (V3 c : {still, leaf}) scene.picture(clock.id, c + V3{0, .02f, 0}, {kLeafW / 2 - .06f, 0, 0}, {0, kLeafH / 2 - .06f, 0}, Scene::Glass);
   }
 
   std::string prompt() const {
@@ -1632,6 +1662,7 @@ class Cabin {
       case Hit::Sofa: return "[E]  Sit down";
       case Hit::Bench: return "[E]  Workbench";
       case Hit::Tray: return look.i < int(tray.items().size()) ? "[E]  " + tray.items()[size_t(look.i)].name() + "     [X]  Menu" : "";
+      case Hit::Patio: return patioOpen ? "[E]  Close the door" : "[E]  Open the door";
       case Hit::Door: return session ? "[E]  Lock, log out or shut down" : "[E]  Leave";
       default: return "";
     }
@@ -1793,6 +1824,10 @@ class Cabin {
         float lo, hi;
         arg >> lo >> hi;
         if (body.yaw < lo || body.yaw > hi) fail("yaw is " + std::to_string(body.yaw) + ", not " + rest);
+      } else if (cmd == "deep") {  // the same for how far into the room we stand: the TV wall is at -4
+        float lo, hi;
+        arg >> lo >> hi;
+        if (body.pos.z < lo || body.pos.z > hi) fail("stands at " + std::to_string(body.pos.z) + ", not " + rest);
       } else if (cmd == "press") {
         std::vector<SDL_Scancode> ks;
         for (std::string k; std::getline(arg, k, '+');) ks.push_back(named(k));

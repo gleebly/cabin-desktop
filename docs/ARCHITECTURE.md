@@ -73,6 +73,8 @@ cloth and grass are computed in the shader, so there are no textures to install.
   follows rays across that picture and softens the result like varnish does. What is
   off screen falls back to the bounced light, the TV and the doorway.
 - **Corners, sunbeams and glow** are separate passes at reduced size.
+- **Glass** in the patio door is drawn last, over what is behind it, with a faint mirror
+  image of the room or the sky.
 - **The app picture skips all of that**: its pixels are marked, and the last pass
   shows them unchanged, so text on the TV stays exact. Fullscreen draws no room.
 

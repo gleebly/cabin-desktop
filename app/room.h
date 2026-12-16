@@ -18,6 +18,14 @@ struct Solid { float x0, z0, x1, z1; };
 const std::vector<Solid>& solids();
 float floorAt(float x, float z);
 
+// The sliding door to the patio: the left panel stays, the right one moves in front of it.
+// slid: 0 closed, 1 open.
+constexpr V3 kPatio{-4.2f, 1.15f, kZ0 - .115f};  // middle of the opening
+constexpr float kLeafW = 1.10f, kLeafH = 2.2f;
+V3 leafAt(float slid);
+Solid leafSolid(float slid);
+void patioLeaf(Mesh& m, V3 middle);
+
 struct Lamp {
   V3 pos, dir, color;  // linear, at one metre
   float spread;        // half angle in radians

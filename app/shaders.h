@@ -240,6 +240,11 @@ void main(){vec2 q=vec2(gl_VertexID&1,(gl_VertexID>>1)&1);uv=vec2(q.x,1.-q.y);wp
 inline const char* kPicFS = R"(
 uniform sampler2D t; uniform int look; uniform vec3 gain; in vec2 uv; in vec3 wp,wn; layout(location=0) out vec4 o;
 void main(){
+  if(look==3){  // a sheet of glass: a hint of grey, and the room or the sky mirrored in it, most at a slant
+    vec3 v=normalize(eye.xyz-wp),n=dot(wn,v)<0.?-wn:wn,r=reflect(-v,n); float f=min(.07+.93*pow(1.-max(dot(n,v),0.),5.),.85);
+    vec3 c=n.z>0.?around(indoors(wp+r*2.),r):skyBase(normalize(vec3(r.x,abs(r.y)+.02,r.z)))*tvSize.z;
+    o=vec4(c*f,f+.04); return;
+  }
   vec4 x=texture(t,uv);
   if(look==2){o=vec4(x.rgb,0);return;}  // alpha 0: shown as it is
   vec3 c=pow(x.rgb/max(x.a,.004),vec3(2.2));
