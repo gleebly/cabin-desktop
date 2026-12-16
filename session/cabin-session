@@ -3,7 +3,16 @@
 # (no Plasma involved), and Cabin is the only program it shows.
 # The log is ~/.local/state/cabin/session.log.
 set -u
-lib=${CABIN_LIB:-/usr/local/lib/cabin}
+lib=${CABIN_LIB:-$(dirname "$(readlink -f "$0")")/../lib/cabin}
+
+if [ "${1:-}" = --window ]; then  # a look around inside another desktop, with a D-Bus session of its own
+  shift
+  export CABIN_PRIVATE_BUS=1
+  unit=cabin-window-$$.scope
+  trap 'systemctl --user stop "$unit" 2>/dev/null' EXIT
+  systemd-run --user --scope --quiet --collect --unit="$unit" dbus-run-session -- "$lib/bin/cabin" "$@"
+  exit
+fi
 
 if [ -z "${CABIN_INNER:-}" ]; then
   state=${XDG_STATE_HOME:-$HOME/.local/state}/cabin

@@ -13,10 +13,29 @@ follows the clock: sun through the patio doors by day, lamps and stars at night.
 |---|---|
 | ![The shelf](docs/img/shelf.png) | ![The Bazaar](docs/img/bazaar.png) |
 
-    make && sudo make install     # adds Cabin to the login screen, changes nothing else
-    sudo make uninstall           # takes it away again
+## Install
 
-To try it in a window of your current desktop first: `scripts/run.sh`
+For **CachyOS, Arch Linux** and other systems with pacman. Paste this in a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gleebly/cabin-desktop/main/install.sh | bash
+```
+
+It fetches what Cabin needs, builds it and adds it to the login screen. Then log out,
+choose **Cabin** in the session list and log in. Your current desktop stays as it is.
+
+| | |
+|---|---|
+| Look around first, in a window | `cabin-session --window` |
+| Update | run the install line again |
+| Remove | the same line with `-s -- --remove` after `bash` |
+| Needs | a 64-bit PC and a graphics card with OpenGL ES 3.1 (about 2014 or newer) |
+
+Read [what the script does](install.sh) before you run it, as with any script from the
+internet. Something wrong? See [troubleshooting](docs/SETUP.md#troubleshooting). Cabin is
+young: keep another desktop installed next to it.
+
+## Getting around
 
 | Where | Keys |
 |---|---|
@@ -38,7 +57,7 @@ receive the letter f, which is why it is not the default. `Super` always belongs
 
 - [Architecture](docs/ARCHITECTURE.md): data flow, state machine, Approach A against B
 - [Roadmap](docs/ROADMAP.md): what is done, what is next, known gaps
-- [CachyOS setup](docs/SETUP.md): packages, environment, portals
+- [Setup by hand](docs/SETUP.md): packages, environment, portals
 
 Tests: `make test` for logic, and `make e2e` for everything else with real apps:
 Wayland and X11 windows, game input, clipboard, search, tray, the Bazaar with a

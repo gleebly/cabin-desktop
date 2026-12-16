@@ -62,7 +62,9 @@ install: $(B)/cabin
 	install -Dm755 scripts/bazaar.sh $(LIB)/scripts/bazaar.sh
 	install -Dm755 session/cabin-session $(DESTDIR)$(PREFIX)/bin/cabin-session
 	install -Dm644 session/cabin-session.target $(DESTDIR)$(PREFIX)/lib/systemd/user/cabin-session.target
-	install -Dm644 session/cabin.desktop $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop
+	install -d $(DESTDIR)/usr/share/wayland-sessions
+	sed 's|/usr/local|$(PREFIX)|' session/cabin.desktop > $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop
+	chmod 644 $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop
 	install -Dm644 session/cabin-portals.conf $(DESTDIR)/usr/share/xdg-desktop-portal/cabin-portals.conf
 uninstall:
 	rm -f $(LIB)/bin/cabin $(LIB)/scripts/bazaar.sh $(DESTDIR)$(PREFIX)/bin/cabin-session \

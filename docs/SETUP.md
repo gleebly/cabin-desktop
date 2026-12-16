@@ -1,4 +1,7 @@
-# CachyOS setup
+# Setup
+
+The [install line](../README.md#install) does all of this for you. The rest of this page is
+for building by hand, for developing, and for when something goes wrong.
 
 ## Packages
 
@@ -15,6 +18,8 @@ offer OpenGL ES 3.1 (any current Mesa). Without a GPU render node Cabin falls ba
 
     make
     sudo make install
+
+Use this or the install line, not both: the install line removes what this installed.
 
 This adds a "Cabin" entry to the login screen. Plasma stays as it is and remains
 selectable. Log out, choose Cabin in the session list, and log in.
