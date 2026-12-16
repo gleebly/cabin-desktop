@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 #include <pango/pangocairo.h>
 #include <spawn.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <array>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -24,6 +26,8 @@
 #include "modes.h"
 #include "notify.h"
 #include "render.h"
+#include "room.h"
+#include "scene.h"
 #include "search.h"
 #include "slots.h"
 #include "tray.h"
@@ -33,15 +37,9 @@ extern char** environ;
 
 namespace {
 
-// Room layout in metres: x right, y up, -z towards the TV wall.
 constexpr float kLook = .0022f;  // radians per unit of mouse movement
-constexpr float kX0 = -6.5f, kX1 = 6.5f, kZ0 = -4, kZ1 = 4.2f, kCeil = 2.9f, kFov = 1.1f;
-constexpr float kTvW = 2.8f, kTvH = kTvW * 9 / 16;
-constexpr V3 kTv{0, 1.72f, kZ0 + 0.16f};
-constexpr float kBayW = 1.06f, kShelfZ = -2.95f, kShelfX = kX0 + 0.36f;
-constexpr int kCols = 6, kRows = 5, kPerPage = kCols * kRows;
-constexpr V3 kOak{0.66f, 0.46f, 0.30f}, kDark{0.45f, 0.30f, 0.20f}, kWall{0.86f, 0.83f, 0.78f}, kSofa{0.82f, 0.78f, 0.70f};
-constexpr V3 kGreen{0.25f, 0.95f, 0.5f}, kBlack{0.07f, 0.07f, 0.08f};
+constexpr float kFov = 1.1f;
+constexpr int kPerPage = kCols * kRows;
 
 // USB HID usage (= SDL scancode) to evdev keycode; same table as Linux usbkbd.
 constexpr uint8_t kHid[232] = {
@@ -54,23 +52,6 @@ constexpr uint8_t kHid[232] = {
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     29,42,56,125,97,54,100,126};
 
-struct Solid { float x0, z0, x1, z1; };
-const Solid kSolids[] = {
-    {kX0, kShelfZ - .1f, kShelfX + .05f, kShelfZ + kBayW * 6 + .1f},  // shelf
-    {-1.75f, kZ0, 1.75f, kZ0 + .5f},                                  // TV stand
-    {3.5f, kZ0, kX1, -1.55f},                                         // bazaar
-    {5.35f, .2f, kX1, kZ1}, {3.9f, 3.35f, kX1, kZ1},                  // workbench
-    {-.95f, -.55f, .95f, .35f},                                       // coffee table
-    {-1.95f, .95f, 1.95f, 1.75f}, {-1.95f, -.3f, -1.25f, 1.75f},      // sofa
-    {kX0, kZ0 - .1f, -5.3f, kZ0 + .1f}, {-3.1f, kZ0 - .1f, kX1, kZ0 + .1f},  // back wall, patio gap
-    {kX0, kZ1 - .1f, -4.7f, kZ1 + .1f}, {-3.1f, kZ1 - .1f, kX1, kZ1 + .1f},  // front wall, door gap
-};
-
-float floorAt(float x, float z) {
-  float in = std::min({x + 2.8f, 2.8f - x, z + 1.9f, 2.1f - z});
-  return in < 0 ? 0 : in < .35f ? -.18f : -.36f;
-}
-
 enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray };
 enum class Leave { None, Logout, Restart, Shutdown };
 struct Target { Hit kind = Hit::None; int i = 0; };
@@ -79,6 +60,7 @@ struct Metrics {
   float cpu = 0, ram = 0, gpu = -1;
   unsigned long long idle0 = 0, total0 = 0;
   std::string gpuPath;
+  std::deque<std::array<float, 3>> history;  // one a second
   Metrics() {
     std::error_code ec;
     for (auto& e : std::filesystem::directory_iterator("/sys/class/drm", ec))
@@ -104,6 +86,8 @@ struct Metrics {
     }
     ram = float(1 - avail / all);
     if (int g; !gpuPath.empty() && std::ifstream(gpuPath) >> g) gpu = float(g) / 100;
+    history.push_back({cpu, ram, gpu});
+    if (history.size() > 90) history.pop_front();
   }
 };
 
@@ -185,7 +169,13 @@ class Cabin {
   struct { std::string title; std::vector<Item> items; int sel = 0; } menu;
   Leave leaving = Leave::None, refused = Leave::None, after = Leave::None;
   double leaveBy = 0;
-  Renderer::Tex clock;
+  Renderer::Tex clock, graph, facts;
+  Scene scene;
+  Mesh moving;
+  size_t movingKey = 0;
+  int stocked = 0;
+  float lift = 0, hour = -1;  // of the case looked at; fixed time of day if >= 0
+  Target lifted;
   std::string clockText;
   int w = 0, h = 0;
   Camera body{{-3.9f, 1.65f, 3.5f}, .48f, -.05f};
@@ -220,10 +210,6 @@ class Cabin {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    if (opt.script.empty()) {
-      SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
-      SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
-    }
     win = SDL_CreateWindow("Cabin", opt.w, opt.h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (opt.fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
     gl = win ? SDL_GL_CreateContext(win) : nullptr;
     if (!gl) { fail(SDL_GetError()); return false; }
@@ -241,7 +227,13 @@ class Cabin {
     ev.mapped = [this](WindowId id, pid_t pid) { onMapped(id, pid); };
     ev.unmapped = [this](WindowId id) { onUnmapped(id); };
     hostKeys.init(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)));
-    if (!r.init(&err) || !wl.init(opt.tvW, opt.tvH, refresh, hostKeys.keymap, ev, &err)) { fail(err); return false; }
+    Mesh room;
+    buildRoom(room);
+    std::string gpu = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const char* q = getenv("CABIN_SIMPLE");
+    scene.simple = q ? *q == '1' : gpu.find("llvmpipe") != std::string::npos || gpu.find("softpipe") != std::string::npos;
+    if (const char* t = getenv("CABIN_HOUR")) hour = std::clamp(float(atof(t)), 0.f, 24.f);
+    if (!r.init(&err) || !scene.init(room, &err) || !wl.init(opt.tvW, opt.tvH, refresh, hostKeys.keymap, ev, &err)) { fail(err); return false; }
     std::fprintf(stderr, "cabin: WAYLAND_DISPLAY=%s DISPLAY=%s, dmabuf %s, keyboard layout %s\n", wl.socketName().c_str(), wl.x11Display().c_str(),
                  wl.dmabufSupported() ? "on" : "off (software copies)", hostKeys.keymap.empty() ? "from XKB_DEFAULT_*" : "from the host");
 
@@ -263,22 +255,8 @@ class Cabin {
         if (*a && session && (a == custom || !privateBus) && !access(a, X_OK)) { helpers.push_back(helper({a})); break; }
     }
     stockShelf();
-    r.paint(idle, 1280, 720, [&](cairo_t* c) {
-      cairo_pattern_t* g = cairo_pattern_create_radial(640, 300, 40, 640, 360, 800);
-      cairo_pattern_add_color_stop_rgb(g, 0, .07, .30, .28);
-      cairo_pattern_add_color_stop_rgb(g, 1, .01, .05, .06);
-      cairo_set_source(c, g);
-      cairo_paint(c);
-      cairo_pattern_destroy(g);
-      PangoLayout* l = pango_cairo_create_layout(c);
-      pango_layout_set_markup(l, "<span font='Sans Bold 34'>Nothing playing</span>\n<span font='Sans 19'>Pick a case from the shelf on the left wall</span>", -1);
-      pango_layout_set_width(l, 1280 * PANGO_SCALE);
-      pango_layout_set_alignment(l, PANGO_ALIGN_CENTER);
-      cairo_set_source_rgb(c, .85, .97, .93);
-      cairo_move_to(c, 0, 300);
-      pango_cairo_show_layout(c, l);
-      g_object_unref(l);
-    });
+    paintClock();
+    metrics.sample(), paintPanel();
     if (opt.script.empty()) say("Look with the mouse or arrow keys, walk with WASD. Tap Super to find apps" + std::string(session ? ", lock or log out" : ""), 15);
     if (!opt.script.empty()) {
       std::ifstream f(opt.script);
@@ -295,7 +273,7 @@ class Cabin {
     for (auto& b : bays) b.clear();
     for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i)), iconOf.push_back(icons.find(apps[i].icon));
     for (int b = 0; b < kShelves; ++b) page[b] = std::min(page[b], std::max(0, (int(bays[b].size()) - 1) / kPerPage));
-    look = {};
+    look = {}, ++stocked;
   }
   void checkShelf() {  // apps installed or removed while we run, by the Bazaar or anything else
     if (desktopDirsStamp() == shelfStamp) return;
@@ -957,58 +935,123 @@ class Cabin {
     constexpr float R = .25f;
     float x = std::clamp(body.pos.x + dx, kX0 + R, kX1 - R), z = std::clamp(body.pos.z + dz, -7.2f, 6.2f);
     if (z < kZ0 || z > kZ1) x = std::clamp(x, -5.6f, -2.8f);  // patio deck and porch
-    for (auto& s : kSolids)
+    for (auto& s : solids())
       if (x > s.x0 - R && x < s.x1 + R && z > s.z0 - R && z < s.z1 + R) return;
     body.pos.x = x, body.pos.z = z;
   }
 
+  static void words(cairo_t* c, const std::string& s, const char* font, double x, double y, int align = 0) {  // align: 0 left, 1 centre
+    PangoLayout* l = pango_cairo_create_layout(c);
+    PangoFontDescription* d = pango_font_description_from_string(font);
+    pango_layout_set_font_description(l, d), pango_font_description_free(d);
+    pango_layout_set_text(l, s.c_str(), -1);
+    int tw, th;
+    pango_layout_get_pixel_size(l, &tw, &th);
+    cairo_move_to(c, align ? x - tw / 2.0 : x, y - th / 2.0);
+    pango_cairo_show_layout(c, l);
+    g_object_unref(l);
+  }
+  // The workbench screens: load now, load over time, and this computer.
   void paintPanel() {
-    r.paint(panel, 512, 288, [&](cairo_t* c) {
-      cairo_set_source_rgb(c, .02, .06, .05);
-      cairo_paint(c);
-      cairo_select_font_face(c, "monospace", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-      cairo_set_font_size(c, 34);
-      int y = 66;
-      for (auto [n, v] : {std::pair{"CPU", metrics.cpu}, std::pair{"RAM", metrics.ram}, std::pair{"GPU", metrics.gpu}}) {
-        cairo_set_source_rgb(c, .3, 1, .6);
-        cairo_move_to(c, 24, y);
-        cairo_show_text(c, n);
-        cairo_set_source_rgb(c, .07, .2, .14);
-        cairo_rectangle(c, 110, y - 26, 260, 28);
-        cairo_fill(c);
-        char t[16] = "n/a";
+    static constexpr double hue[3][3] = {{.25, 1, .55}, {.35, .80, 1}, {1, .72, .30}};
+    static const char* name[3] = {"CPU", "RAM", "GPU"};
+    auto back = [](cairo_t* c) { cairo_set_source_rgb(c, .015, .045, .04), cairo_paint(c); };
+    r.paint(panel, 512, 298, [&](cairo_t* c) {
+      back(c);
+      cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
+      for (int i = 0; i < 3; ++i) {
+        double x = 92 + i * 164, y = 140, v = std::array{metrics.cpu, metrics.ram, metrics.gpu}[size_t(i)], a0 = .75 * M_PI;
+        cairo_set_line_width(c, 15);
+        cairo_set_source_rgba(c, hue[i][0], hue[i][1], hue[i][2], .16), cairo_new_path(c), cairo_arc(c, x, y, 58, a0, a0 + 1.5 * M_PI), cairo_stroke(c);
         if (v >= 0) {
-          cairo_set_source_rgb(c, v > .85f ? 1 : .2, v > .85f ? .4 : .85, .4);
-          cairo_rectangle(c, 110, y - 26, 260 * v, 28);
-          cairo_fill(c);
-          std::snprintf(t, sizeof t, "%3.0f%%", v * 100);
+          if (v > .9) cairo_set_source_rgb(c, 1, .35, .25);
+          else cairo_set_source_rgb(c, hue[i][0], hue[i][1], hue[i][2]);
+          cairo_new_path(c), cairo_arc(c, x, y, 58, a0, a0 + 1.5 * M_PI * std::clamp(v, .01, 1.)), cairo_stroke(c);
         }
-        cairo_set_source_rgb(c, .8, 1, .9);
-        cairo_move_to(c, 390, y);
-        cairo_show_text(c, t);
-        y += 84;
+        cairo_set_source_rgb(c, .88, 1, .95);
+        words(c, v < 0 ? "n/a" : std::to_string(int(v * 100 + .5)) + "%", "Sans Bold 19", x, y, 1);
+        cairo_set_source_rgb(c, .55, .75, .68), words(c, name[i], "Sans Bold 15", x, y + 66, 1);
+      }
+    });
+    r.paint(graph, 640, 372, [&](cairo_t* c) {
+      back(c);
+      cairo_set_line_width(c, 1), cairo_set_source_rgba(c, .3, .8, .6, .14);
+      for (int i = 0; i <= 4; ++i) cairo_move_to(c, 20, 70 + i * 70), cairo_line_to(c, 620, 70 + i * 70), cairo_stroke(c);
+      for (int i = 0; i < 3; ++i) {
+        cairo_set_source_rgb(c, hue[i][0], hue[i][1], hue[i][2]), words(c, name[i], "Sans Bold 17", 24 + i * 90, 34);
+        size_t n = metrics.history.size();
+        if (n < 2 || metrics.history.back()[size_t(i)] < 0) continue;
+        cairo_new_path(c);
+        for (size_t k = 0; k < n; ++k) cairo_line_to(c, 620 - double(n - 1 - k) * 600 / 89, 350 - 280 * std::clamp(metrics.history[k][size_t(i)], 0.f, 1.f));
+        cairo_set_line_width(c, 3.5), cairo_stroke_preserve(c);
+        cairo_line_to(c, 620, 350), cairo_line_to(c, 620 - double(n - 1) * 600 / 89, 350), cairo_close_path(c);
+        cairo_set_source_rgba(c, hue[i][0], hue[i][1], hue[i][2], .10), cairo_fill(c);
+      }
+    });
+    utsname u{};
+    uname(&u);
+    double up = 0;
+    std::ifstream("/proc/uptime") >> up;
+    std::error_code ec;
+    auto disk = std::filesystem::space("/", ec);
+    int m_ = int(up / 60);
+    std::string rows[4][2] = {{"Name", u.nodename}, {"Kernel", u.release}, {"Up for", (m_ >= 60 ? std::to_string(m_ / 60) + " h " : "") + std::to_string(m_ % 60) + " min"},
+                              {"Disk free", ec ? "n/a" : std::to_string(disk.available >> 30) + " of " + std::to_string(disk.capacity >> 30) + " GB"}};
+    r.paint(facts, 512, 298, [&](cairo_t* c) {
+      back(c);
+      for (int i = 0; i < 4; ++i) {
+        cairo_set_source_rgb(c, .35, .85, .60), words(c, rows[i][0], "Sans 15", 30, 52 + i * 64);
+        cairo_set_source_rgb(c, .88, 1, .95), words(c, rows[i][1], "Sans Bold 16", 190, 52 + i * 64);
       }
     });
   }
 
   void paintClock() {
-    char t[32];
+    char t[64];
     time_t s = time(nullptr);
-    strftime(t, sizeof t, "%H:%M\n%a %-d %b", localtime(&s));
+    strftime(t, sizeof t, "%H:%M\n%a %-d %b\n%A, %-d %B", localtime(&s));
     if (clockText == t) return;
     clockText = t;
-    r.paint(clock, 256, 128, [&](cairo_t* c) {
-      cairo_set_source_rgb(c, .05, .04, .035);
-      cairo_paint(c);
-      PangoLayout* l = pango_cairo_create_layout(c);
-      auto nl = clockText.find('\n');
-      pango_layout_set_markup(l, ("<span font='Sans Bold 42'>" + clockText.substr(0, nl) + "</span>\n<span font='Sans 16'>" + clockText.substr(nl + 1) + "</span>").c_str(), -1);
-      pango_layout_set_width(l, 256 * PANGO_SCALE);
-      pango_layout_set_alignment(l, PANGO_ALIGN_CENTER);
-      cairo_set_source_rgb(c, 1, .86, .62);
-      cairo_move_to(c, 0, 12);
-      pango_cairo_show_layout(c, l);
-      g_object_unref(l);
+    std::istringstream in(clockText);
+    std::string hm, day, longDay;
+    std::getline(in, hm), std::getline(in, day), std::getline(in, longDay);
+    r.paint(clock, 352, 176, [&](cairo_t* c) {
+      cairo_set_source_rgb(c, .035, .03, .028), cairo_paint(c);
+      cairo_set_source_rgb(c, 1, .83, .56);
+      words(c, hm, "Sans Bold 56", 176, 72, 1), words(c, day, "Sans Medium 21", 176, 142, 1);
+    });
+    r.paint(idle, 1920, 1080, [&](cairo_t* c) {  // what the TV shows with no app: hills under an aurora
+      cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, 0, 1080);
+      cairo_pattern_add_color_stop_rgb(g, 0, .012, .035, .060), cairo_pattern_add_color_stop_rgb(g, .65, .03, .16, .17), cairo_pattern_add_color_stop_rgb(g, 1, .05, .24, .21);
+      cairo_set_source(c, g), cairo_paint(c), cairo_pattern_destroy(g);
+      uint32_t seed = 5;
+      auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return double(seed >> 8) / 16777216.; };
+      for (int i = 0; i < 260; ++i) {
+        double x = rnd() * 1920, y = rnd() * 640, q = rnd();
+        cairo_set_source_rgba(c, .85, 1, .97, .15 + q * .6), cairo_arc(c, x, y, .6 + q * q * 1.5, 0, 2 * M_PI), cairo_fill(c);
+      }
+      cairo_set_operator(c, CAIRO_OPERATOR_ADD);
+      for (int b = 0; b < 3; ++b)
+        for (int x = -10; x < 1930; x += 3) {
+          double q = x / 1920. * 6.28, y = 430 - b * 95 + 80 * std::sin(q * .9 + b * 1.9) + 34 * std::sin(q * 2.7 + b), l = 250 + 90 * std::sin(q * 1.6 + b * 2.3) + 26 * std::sin(x * .071 + b);
+          double al = .115 * (.6 + .4 * std::sin(q * 3.1 + b * 1.3)) * (.82 + .18 * std::sin(x * .19 + std::sin(x * .043) * 3));
+          g = cairo_pattern_create_linear(0, y - l, 0, y + 40);
+          cairo_pattern_add_color_stop_rgba(g, 0, .10, .35, .75, 0), cairo_pattern_add_color_stop_rgba(g, .7, b == 1 ? .10 : .05, .85, .62, al), cairo_pattern_add_color_stop_rgba(g, 1, .2, 1, .7, 0);
+          cairo_set_source(c, g), cairo_rectangle(c, x, y - l, 3, l + 40), cairo_fill(c), cairo_pattern_destroy(g);
+        }
+      cairo_set_operator(c, CAIRO_OPERATOR_OVER);
+      for (int i = 0; i < 4; ++i) {
+        cairo_move_to(c, 0, 1080);
+        for (int x = 0; x <= 1920; x += 6) {
+          double q = x * .0016 * (1 + i * .35) + i * 4.1;
+          cairo_line_to(c, x, 760 + i * 78 - (115 - i * 20) * std::fabs(std::sin(q)) - 32 * std::sin(q * 2.9 + i) - 6 * std::sin(q * 13));
+        }
+        cairo_line_to(c, 1920, 1080), cairo_close_path(c);
+        cairo_set_source_rgb(c, .028 - i * .006, .13 - i * .030, .135 - i * .030), cairo_fill(c);
+      }
+      cairo_set_source_rgb(c, .93, 1, .98);
+      words(c, hm, "Sans Light 118", 960, 400, 1), words(c, longDay, "Sans 30", 960, 535, 1);
+      cairo_set_source_rgba(c, .85, 1, .95, .72), words(c, "Pick a case from the shelf, or tap Super to search", "Sans 21", 960, 985, 1);
     });
   }
 
@@ -1028,49 +1071,122 @@ class Cabin {
       c.pos = mix(body.pos, kTv + V3{0, 0, tvDistance()}, t);
       c.yaw = std::remainder(body.yaw, 6.2831853f) * (1 - t);
       c.pitch = body.pitch * (1 - t);
-      r.begin(c, w, h, kFov, tv, kTv + V3{0, 0, .4f});
-      drawRoom();
-      r.quad(tv, kTv + V3{0, 0, .061f}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0});
+      arrange();
+      scene.begin({c, w, h, kFov, tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600))});
+      scene.picture(tv, kTv + V3{0, 0, .031f}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0}, Scene::Screen);
+      drawPictures();
+      scene.end();
     }
     hud();
     if (aw) wl.frameDone(aw, ms());
     wl.flush();
   }
 
-  void drawRoom() {
-    auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material m = kFlat) { r.box({x, y, z}, {sx, sy, sz}, c, m); };
-    // Floor around the pit, two steps down into it
-    b(-4.65f, -.25f, .1f, 3.7f, .5f, 8.2f, kOak, kWood);
-    b(4.65f, -.25f, .1f, 3.7f, .5f, 8.2f, kOak, kWood);
-    b(0, -.25f, -2.95f, 5.6f, .5f, 2.1f, kOak, kWood);
-    b(0, -.25f, 3.15f, 5.6f, .5f, 2.1f, kOak, kWood);
-    b(0, -.60f, .1f, 4.9f, .5f, 3.3f, kOak, kWood);
-    b(0, -.34f, -1.725f, 5.6f, .32f, .35f, kDark, kWood);
-    b(0, -.34f, 1.925f, 5.6f, .32f, .35f, kDark, kWood);
-    b(-2.625f, -.34f, .1f, .35f, .32f, 4.0f, kDark, kWood);
-    b(2.625f, -.34f, .1f, .35f, .32f, 4.0f, kDark, kWood);
-    // Walls with the patio and entrance openings, ceiling
-    auto wallZ = [&](float z, float x0, float x1) { b((x0 + x1) / 2, kCeil / 2, z, x1 - x0, kCeil, .2f, kWall); };
-    wallZ(kZ0 - .1f, kX0, -5.3f), wallZ(kZ0 - .1f, -3.1f, kX1), wallZ(kZ1 + .1f, kX0, -4.7f), wallZ(kZ1 + .1f, -3.1f, kX1);
-    b(-4.2f, 2.6f, kZ0 - .1f, 2.2f, .6f, .2f, kWall), b(-3.9f, 2.6f, kZ1 + .1f, 1.6f, .6f, .2f, kWall);
-    b(kX0 - .1f, kCeil / 2, .1f, .2f, kCeil, 8.6f, kWall), b(kX1 + .1f, kCeil / 2, .1f, .2f, kCeil, 8.6f, kWall);
-    b(0, kCeil + .05f, .1f, 13.4f, .1f, 8.6f, {.75f, .70f, .63f});
-    for (float z : {-2.6f, .1f, 2.8f}) b(0, kCeil - .08f, z, 13, .16f, .18f, kDark, kWood);
-    // Patio and porch
-    b(-4.2f, -.08f, -5.75f, 4, .16f, 3.3f, {.62f, .48f, .38f}, kWood), b(-3.9f, -.08f, 5.4f, 3.4f, .16f, 2.2f, {.55f, .40f, .29f}, kWood);
-    b(0, -.4f, -20, 60, .1f, 31, {.35f, .48f, .27f}), b(0, -.4f, 20, 60, .1f, 31, {.35f, .48f, .27f});
-    for (float x : {-5.25f, -4.2f, -3.15f}) b(x, 1.15f, kZ0 - .1f, .07f, 2.3f, .08f, kBlack);
-    b(-4.2f, 2.58f, kZ0 + .02f, .74f, .38f, .05f, kBlack);
-    r.quad(clock.id, {-4.2f, 2.58f, kZ0 + .048f}, {.35f, 0, 0}, {0, .175f, 0});
-    b(-4.78f, 1.1f, kZ1 + .75f, .06f, 2.2f, 1.3f, kOak, kWood);  // the front door, open
-    plant(-5.8f, -6.6f), plant(-2.6f, -6.6f), plant(2.2f, -3.5f), plant(3.55f, 3.75f);
-    b(-3.9f, .01f, 3.6f, 1.4f, .02f, .8f, {.60f, .44f, .27f});
-    // TV wall
-    b(0, kCeil / 2, kZ0 + .03f, 5.2f, kCeil, .06f, kDark, kWood);
-    b(0, .25f, kZ0 + .3f, 3.2f, .46f, .42f, kOak, kWood);
-    b(0, .54f, kZ0 + .32f, 1.3f, .09f, .12f, kBlack);
-    for (float x : {-1.95f, 1.95f}) b(x, .5f, kZ0 + .3f, .26f, 1, .28f, kBlack);
-    b(kTv.x, kTv.y, kTv.z, kTvW + .07f, kTvH + .07f, .12f, kBlack);
+  static float clockHour() {
+    time_t s = time(nullptr);
+    tm t{};
+    localtime_r(&s, &t);
+    return float(t.tm_hour) + float(t.tm_min) / 60;
+  }
+
+  // Cases, signs and books. Built again only when something moved.
+  void arrange() {
+    bool walk = modes.mode() == Mode::Walk;
+    bool on = walk && (look.kind == Hit::Case || look.kind == Hit::Slot);
+    if (on && (look.kind != lifted.kind || look.i != lifted.i)) lifted = look, lift = 0;
+    lift = std::clamp(lift + (on ? .14f : -.14f), 0.f, 1.f);
+    size_t key = 1469598103934665603u;
+    auto mixIn = [&](size_t x) { key = (key ^ x) * 1099511628211u; };
+    mixIn(size_t(stocked));
+    for (int p : page) mixIn(size_t(p));
+    for (auto& s : table.slots) mixIn(s ? std::hash<std::string>{}(s->name) : 0);
+    mixIn(table.waiting.size()), mixIn(size_t(table.active + 1)), mixIn(tray.items().size());
+    size_t shape = key;
+    mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
+    if (key == movingKey) return;
+    static size_t shapeWas = 0;
+    movingKey = key;
+    moving.clear(), moving.block = false;
+    for (int b = 0; b < kShelves; ++b) {
+      int left = std::min(kPerPage, int(bays[b].size()) - page[b] * kPerPage);
+      for (int n = 0; n < left; ++n) {
+        int i = bays[b][page[b] * kPerPage + n];
+        moving.box(caseAt(b, n, i), {.026f, .212f, .150f}, hashColor(apps[size_t(i)].name) * .55f, kGloss, .004f);
+      }
+      for (int row = (std::max(0, left) + kCols - 1) / kCols; row < kRows; ++row) books(moving, b, row, uint32_t(b * kRows + row + 1));
+      auto [c, hw, hh, name] = signAt(b);
+      moving.box(c - V3{.022f, 0, 0}, {.036f, hh * 2 + .05f, hw * 2 + .09f}, tint(b) * .80f, kGlow, .012f);
+      moving.box(c - V3{.034f, 0, 0}, {.03f, hh * 2 + .075f, hw * 2 + .115f}, kBlack, kSatin, .012f);
+    }
+    for (int i = 0; i < SlotTable::kSlots; ++i) {
+      V3 p = slotPos(i);
+      bool act = table.active == i;
+      moving.box({p.x, .0885f, p.z}, {.262f, .006f, .362f}, act ? V3{.30f, 1, .55f} : V3{.10f, .42f, .24f}, kGlow, .002f);
+      moving.box({p.x, .0895f, p.z}, {.246f, .007f, .346f}, {.17f, .12f, .09f}, kGloss, .002f);
+      if (table.slots[i]) moving.box(slotCase(i), {.228f, .022f, .312f}, hashColor(table.slots[i]->name) * .55f, kGloss, .005f);
+    }
+    for (size_t i = 0; i < std::min<size_t>(table.waiting.size(), 8); ++i)  // the waiting pile
+      moving.at({.2f, .1f + float(i) * .023f, -.42f}, .12f * float(i % 3) - .1f), moving.box({}, {.31f, .02f, .2f}, hashColor(table.waiting[i].name) * .7f, kGloss, .004f);
+    moving.at({});
+    for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) {
+      V3 c = trayPos(i);
+      moving.box(c, {.15f, .15f, .024f}, kOak, kWood, .012f), moving.box(c + V3{0, -.06f, -.03f}, {.09f, .02f, .06f}, kDark, kWood);
+    }
+    scene.setMoving(moving, shape != shapeWas);
+    shapeWas = shape;
+  }
+  V3 caseAt(int bay, int n, int app) const {
+    V3 p = casePos(bay, n) - V3{0, .008f, 0};
+    if (lifted.kind == Hit::Case && lifted.i == app) p = p + V3{.075f, .012f, 0} * (lift * lift * (3 - 2 * lift));
+    return p;
+  }
+  V3 slotCase(int i) const {
+    V3 p = slotPos(i);
+    return {p.x, .106f + (lifted.kind == Hit::Slot && lifted.i == i ? .045f * lift : 0), p.z};
+  }
+  static V3 tint(int b) {
+    static const V3 t[kShelves] = {{.95f, .50f, .10f}, {.12f, .42f, .92f}, {.92f, .16f, .16f}, {.50f, .24f, .86f}, {.08f, .68f, .32f}, {.78f, .22f, .72f}};
+    return t[b];
+  }
+  struct Sign { V3 c; float hw, hh; std::string name; };
+  Sign signAt(int b) {
+    std::string name = kShelfNames[b];
+    int pages = (int(bays[b].size()) + kPerPage - 1) / kPerPage;
+    if (pages > 1) name += "  " + std::to_string(page[b] + 1) + "/" + std::to_string(pages);
+    auto t = r.text(name, 64);
+    float hh = .105f, hw = hh * float(t.w) / float(t.h);
+    if (hw > .42f) hh *= .42f / hw, hw = .42f;
+    return {{kShelfX + .035f, 2.44f, kShelfZ + kBayW * (float(b) + .5f)}, hw, hh, name};
+  }
+
+  // Everything with a texture: covers, lettering, screens.
+  void drawPictures() {
+    scene.picture(clock.id, {-4.2f, 2.58f, kZ0 + .047f}, {.35f, 0, 0}, {0, .175f, 0}, Scene::Glow, V3{1, 1, 1} * .9f);
+    for (int i = 0; i < 3; ++i) scene.picture((i == 0 ? graph : i == 1 ? panel : facts).id, {6.181f, 1.2f, .85f + float(i) * 1.05f}, {0, 0, .465f}, {0, .268f, 0}, Scene::Glow, V3{1, 1, 1} * 1.1f);
+    scene.picture(graph.id, {kX1 - .058f, 2.1f, 2.1f}, {0, 0, .77f}, {0, .432f, 0}, Scene::Glow);
+    auto letters = [&](const std::string& s, V3 c, float hh, V3 gain) {
+      auto t = r.text(s, 96);
+      scene.picture(t.id, c, {hh * float(t.w) / float(t.h), 0, 0}, {0, hh, 0}, Scene::Glow, gain);
+    };
+    letters("BAZAAR", {4.97f, 2.295f, -1.478f}, .115f, {2.2f, 1.35f, .62f});
+    letters("PACKAGES", {4.97f, 2.125f, -1.478f}, .060f, {.25f, 1.7f, .65f});
+    for (int b = 0; b < kShelves; ++b) {
+      auto [c, hw, hh, name] = signAt(b);
+      scene.picture(r.text(name, 64).id, c, {0, 0, -hw}, {0, hh, 0}, Scene::Glow, V3{1, 1, 1} * 2.2f);
+      for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n) {
+        int i = bays[b][page[b] * kPerPage + n];
+        scene.picture(r.caseCover(apps[size_t(i)].name, hashColor(apps[size_t(i)].name), "", iconOf[size_t(i)]).id, caseAt(b, n, i) + V3{.0135f, 0, 0}, {0, 0, -.0735f}, {0, .1035f, 0}, Scene::Lit);
+      }
+    }
+    for (int i = 0; i < SlotTable::kSlots; ++i) {
+      V3 p = slotPos(i);
+      if (auto& s = table.slots[i])
+        scene.picture(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1), s->icon).id, slotCase(i) + V3{0, .0115f, 0}, {.111f, 0, 0}, {0, 0, -.153f}, Scene::Lit, V3{1, 1, 1} * (s->window ? 1 : .35f));
+      else {
+        auto t = r.text(std::to_string(i + 1), 64);
+        scene.picture(t.id, {p.x, .0938f, p.z}, {.085f * float(t.w) / float(t.h), 0, 0}, {0, 0, -.085f}, Scene::Glow, V3{1, 1, 1} * .8f);
+      }
+    }
     for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) {
       auto& t = tray.items()[size_t(i)];
       auto& x = trayTex[t.owner + t.path];
@@ -1082,126 +1198,29 @@ class Cabin {
           if (!t.iconDir.empty() && p.empty() && std::filesystem::exists(t.iconDir + "/" + t.icon + ext, ec)) p = t.iconDir + "/" + t.icon + ext;
         if (p.empty()) p = icons.find(t.icon);
         if (p.empty() && !t.pix.empty()) r.pixels(x.tex, t.pixW, t.pixH, t.pix);
-        else r.icon(x.tex, 96, p.empty() ? icons.find("application-x-executable") : p);
+        else r.icon(x.tex, 128, p.empty() ? icons.find("application-x-executable") : p);
       }
-      V3 c = trayPos(i);
       bool hot = modes.mode() == Mode::Walk && look.kind == Hit::Tray && look.i == i;
-      r.box(c, {.14f, .14f, .03f}, hot ? kOak * 1.2f : kDark);
-      glEnable(GL_BLEND);
-      glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-      r.quad(x.tex.id, c + V3{0, 0, .017f}, {.055f, 0, 0}, {0, .055f, 0});
-      glDisable(GL_BLEND);
+      scene.picture(x.tex.id, trayPos(i) + V3{0, 0, .0135f}, {hot ? .066f : .056f, 0, 0}, {0, hot ? .066f : .056f, 0}, Scene::Lit, V3{1, 1, 1} * (hot ? 1.5f : 1));
     }
     if (trayTex.size() > tray.items().size() + 32) {
       for (auto& [k, x] : trayTex) glDeleteTextures(1, &x.tex.id);
       trayTex.clear();
     }
-    // Sofa, rug, table
-    b(0, -.345f, .1f, 3.9f, .02f, 2.9f, {.78f, .72f, .62f});
-    b(0, -.1f, 1.35f, 3.8f, .42f, .8f, kSofa), b(0, .2f, 1.68f, 3.8f, .75f, .16f, kSofa);
-    b(-1.6f, -.1f, .65f, .7f, .42f, 1.9f, kSofa), b(-1.9f, .2f, .65f, .14f, .7f, 1.9f, kSofa);
-    b(-1.6f, .22f, 1.5f, .4f, .34f, .14f, {.38f, .48f, .33f}), b(1.5f, .22f, 1.5f, .4f, .34f, .14f, {.66f, .42f, .28f});
-    b(0, .06f, -.1f, 1.8f, .06f, .85f, kOak, kWood);
-    for (float x : {-.82f, .82f}) for (float z : {-.45f, .25f}) b(x, -.16f, z, .08f, .4f, .08f, kDark);
-    drawTable();
-    drawShelves();
-    // Bazaar: counter, posts, canopy, sign, shopkeeper, crates
-    b(4.85f, .5f, -1.75f, 2.7f, 1, .4f, kDark, kWood), b(3.7f, .5f, -2.8f, .4f, 1, 2.3f, kDark, kWood);
-    b(4.85f, 1.03f, -1.75f, 2.8f, .06f, .5f, kOak, kWood);
-    for (float x : {3.6f, 6.35f}) b(x, 1.3f, -1.65f, .14f, 2.6f, .14f, kDark, kWood);
-    b(4.95f, 2.55f, -1.65f, 2.9f, .16f, .16f, kDark, kWood);
-    for (float y : {1.3f, 1.9f}) b(5, y, kZ0 + .2f, 2.6f, .05f, .4f, kOak, kWood);
-    for (int i = 0; i < 6; ++i) b(4.0f + float(i) * .42f, i % 2 ? 1.47f : 2.06f, kZ0 + .2f, .3f, .28f, .28f, {.72f, .55f, .36f});
-    b(5.0f, .95f, -2.6f, .42f, .7f, .24f, {.42f, .29f, .20f}), b(5.0f, 1.43f, -2.6f, .23f, .27f, .23f, {.88f, .68f, .55f}), b(5.0f, 1.59f, -2.62f, .25f, .09f, .25f, {.30f, .19f, .12f});
-    b(4.65f, 2.15f, -1.6f, .04f, .04f, .04f, {1, .85f, .6f}, kGlow);
-    sign("BAZAAR", {4.95f, 2.28f, -1.54f}, {1, 0, 0}, .13f, {.16f, .10f, .07f});
-    // Workbench
-    b(5.95f, .74f, 2.1f, .95f, .05f, 3.8f, {.62f, .63f, .65f}), b(4.7f, .74f, 3.75f, 1.6f, .05f, .8f, {.62f, .63f, .65f});
-    b(4.1f, .37f, 3.75f, .05f, .7f, .7f, kBlack), b(5.95f, .37f, .25f, .8f, .7f, .05f, kBlack);
-    for (int i = 0; i < 3; ++i) {
-      float z = .85f + float(i) * 1.05f;
-      b(6.2f, 1.2f, z, .05f, .56f, .96f, kBlack), b(6.25f, .85f, z, .1f, .2f, .1f, kBlack);
-      r.quad(panel.id, {6.17f, 1.2f, z}, {0, 0, .46f}, {0, .26f, 0});
-      b(5.75f, .78f, z, .16f, .02f, .45f, kBlack);
-    }
-    b(kX1 - .03f, 2.1f, 2.1f, .05f, .9f, 1.6f, kBlack);
-    r.quad(panel.id, {kX1 - .06f, 2.1f, 2.1f}, {0, 0, .77f}, {0, .43f, 0});
-    b(4.3f, 1.0f, 3.8f, .24f, .48f, .5f, kBlack), b(4.3f, 1.0f, 3.54f, .18f, .4f, .02f, kGreen * .7f, kGlow);
-  }
-  void plant(float x, float z) {
-    r.box({x, .2f, z}, {.36f, .4f, .36f}, {.78f, .76f, .72f});
-    for (int i = 0; i < 5; ++i) {
-      float a = float(i) * 1.26f, l = .62f + .12f * float(i);
-      r.box({x + std::cos(a) * .15f, l, z + std::sin(a) * .15f}, {.17f, .5f, .17f}, {.22f, .42f + .03f * float(i), .20f});
-    }
-  }
-  void sign(const std::string& s, V3 c, V3 right, float hh, V3 back) {
-    auto t = r.text(s, 64);
-    float hw = hh * float(t.w) / float(t.h);
-    V3 n{right.z ? 1.f : 0.f, 0, right.x ? 1.f : 0.f};
-    r.box(c - n * .02f, V3{std::fabs(right.x) * (hw + .05f) * 2 + n.x * .03f, hh * 2, std::fabs(right.z) * (hw + .05f) * 2 + n.z * .03f}, back, kGlow);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    r.quad(t.id, c, right * hw, {0, hh, 0});
-    glDisable(GL_BLEND);
-  }
-  void drawShelves() {
-    static const V3 tint[kShelves] = {{.80f, .42f, .10f}, {.13f, .38f, .75f}, {.75f, .16f, .16f}, {.42f, .22f, .70f}, {.10f, .55f, .28f}, {.62f, .20f, .58f}};
-    float len = kBayW * float(int(kShelves)), mid = kShelfZ + len / 2;
-    r.box({kX0 + .03f, 1.35f, mid}, {.06f, 2.7f, len}, kDark, kWood);
-    for (int i = 0; i <= kShelves; ++i) r.box({kX0 + .18f, 1.35f, kShelfZ + float(i) * kBayW}, {.36f, 2.7f, .05f}, kOak, kWood);
-    for (int i = 0; i <= kRows; ++i) r.box({kX0 + .18f, .55f + float(i) * .33f, mid}, {.34f, .03f, len}, kOak, kWood);
-    r.box({kX0 + .18f, .27f, mid}, {.34f, .52f, len}, kDark, kWood);
-    for (int b = 0; b < kShelves; ++b) {
-      std::string name = kShelfNames[b];
-      int pages = (int(bays[b].size()) + kPerPage - 1) / kPerPage;
-      if (pages > 1) name += "  " + std::to_string(page[b] + 1) + "/" + std::to_string(pages);
-      sign(name, {kShelfX + .02f, 2.43f, kShelfZ + kBayW * (float(b) + .5f)}, {0, 0, -1}, .085f, tint[b]);
-      for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n) {
-        int i = bays[b][page[b] * kPerPage + n];
-        V3 p = casePos(b, n), c = hashColor(apps[i].name);
-        p.y -= .01f;
-        bool hot = modes.mode() == Mode::Walk && look.kind == Hit::Case && look.i == i;
-        if (hot) p.x += .07f;
-        r.box(p, {.03f, .21f, .15f}, c * .6f);
-        r.quad(r.caseCover(apps[i].name, c, "", iconOf[size_t(i)]).id, p + V3{.016f, 0, 0}, {0, 0, -.073f}, {0, .103f, 0}, hot ? 1.15f : .85f);
-      }
-    }
-  }
-  void drawTable() {
-    for (int i = 0; i < SlotTable::kSlots; ++i) {
-      V3 p = slotPos(i);
-      bool on = table.active == i;
-      auto& s = table.slots[i];
-      r.box({p.x, .093f, p.z}, {.27f, .008f, .36f}, on ? kGreen : V3{.12f, .38f, .22f}, kGlow);
-      r.box({p.x, .097f, p.z}, {.25f, .008f, .34f}, {.13f, .10f, .08f});
-      if (s) {  // an open case: cover and disc tray
-        r.box({p.x, .112f, p.z}, {.23f, .022f, .31f}, hashColor(s->name) * .6f);
-        r.quad(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1), s->icon).id, {p.x, .124f, p.z}, {.112f, 0, 0}, {0, 0, -.152f}, s->window ? 1 : .45f);
-      } else {
-        auto t = r.text(std::to_string(i + 1), 64);
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        r.quad(t.id, {p.x, .103f, p.z}, {.08f * float(t.w) / float(t.h), 0, 0}, {0, 0, -.08f});
-        glDisable(GL_BLEND);
-      }
-    }
-    for (size_t i = 0; i < std::min<size_t>(table.waiting.size(), 8); ++i)  // the waiting pile
-      r.box({.2f, .1f + float(i) * .022f, -.4f}, {.31f, .02f, .2f}, hashColor(table.waiting[i].name));
   }
 
   std::string prompt() const {
     if (modes.mode() != Mode::Walk || search.open) return "";
     if (!captured) return "Click to look around, or use the arrow keys";
     switch (look.kind) {
-      case Hit::Tv: return "[E] Use TV    [F] Fullscreen    Scroll: volume";
-      case Hit::Case: return "[E] Start " + apps[look.i].name;
+      case Hit::Tv: return "[E]  Use TV     [F]  Fullscreen    Scroll: volume";
+      case Hit::Case: return "[E]  Start " + apps[look.i].name;
       case Hit::Bay: return bays[look.i].size() > kPerPage ? "Scroll for more" : "";
-      case Hit::Slot: return "[E] Show " + table.slots[look.i]->name + "    [X] Close";
-      case Hit::Bazaar: return "[E] Browse packages";
-      case Hit::Bench: return "[E] Workbench";
-      case Hit::Tray: return look.i < int(tray.items().size()) ? "[E] " + tray.items()[size_t(look.i)].name() + "    [X] Menu" : "";
-      case Hit::Door: return session ? "[E] Lock, log out or shut down" : "[E] Leave";
+      case Hit::Slot: return "[E]  Show " + table.slots[look.i]->name + "     [X]  Close";
+      case Hit::Bazaar: return "[E]  Browse packages";
+      case Hit::Bench: return "[E]  Workbench";
+      case Hit::Tray: return look.i < int(tray.items().size()) ? "[E]  " + tray.items()[size_t(look.i)].name() + "     [X]  Menu" : "";
+      case Hit::Door: return session ? "[E]  Lock, log out or shut down" : "[E]  Leave";
       default: return "";
     }
   }
@@ -1210,7 +1229,7 @@ class Cabin {
     float s = std::max(1.f, float(h) / 900);
     auto line = [&](const std::string& t, float y) {
       auto x = r.text(t, int(20 * s), true);
-      r.sprite(x.id, (float(w) - float(x.w)) / 2, y, float(x.w), float(x.h));
+      r.sprite(x.id, std::round((float(w) - float(x.w)) / 2), std::round(y), float(x.w), float(x.h));
     };
     if (modes.blend() == 0.f) {
       auto d = r.text("•", int(18 * s));
@@ -1218,22 +1237,21 @@ class Cabin {
     }
     if (auto p = prompt(); !p.empty() && menu.items.empty()) line(p, float(h) * .86f);
     if (modes.mode() == Mode::Focus && modes.blend() <= 1.f)
-      line(opt.bareF ? "Ctrl+Esc leave    F fullscreen    Ctrl+1-5 switch" : "Ctrl+Esc leave    Super+F fullscreen    Ctrl+1-5 switch    Super search", float(h) - 40 * s);
+      line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+1-5]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+1-5]  switch     [Super]  search", float(h) - 46 * s);
     std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
     float y = 24 * s;
     for (auto& t : toasts)
       if (t.always || modes.blend() < 2.f) line(t.text, y), y += 44 * s;
-    if (search.open) {
-      float top = float(h) * .24f;
-      line(search.query.empty() ? "Type to find an app" : search.query + "|", top);
-      for (size_t i = 0; i < search.found.size(); ++i)
-        line((int(i) == search.sel ? "▸  " : "") + search.found[i].label + (int(i) == search.sel ? "  ◂" : ""), top + float(i + 1) * 44 * s + 12 * s);
-    }
-    if (!menu.items.empty()) {
-      float top = float(h) * .5f - float(menu.items.size() + 1) * 22 * s;
-      line(menu.title, top - 16 * s);
-      for (size_t i = 0; i < menu.items.size(); ++i)
-        line((int(i) == menu.sel ? "▸  " : "") + menu.items[i].label + (int(i) == menu.sel ? "  ◂" : ""), top + float(i + 1) * 44 * s);
+    if (search.open || !menu.items.empty()) {
+      Renderer::Card k;
+      k.typing = search.open && menu.items.empty();
+      k.title = k.typing ? search.query : menu.title;
+      k.sel = k.typing ? search.sel : menu.sel;
+      if (k.typing) for (auto& f : search.found) k.rows.push_back(f.label);
+      else for (auto& i : menu.items) k.rows.push_back(i.label);
+      auto t = r.card(k, s);
+      float y2 = k.typing ? float(h) * .20f : (float(h) - float(t.h)) / 2;
+      r.sprite(t.id, std::round((float(w) - float(t.w)) / 2), std::round(y2), float(t.w), float(t.h));
     }
     glDisable(GL_BLEND);
   }
@@ -1351,6 +1369,8 @@ class Cabin {
         arg >> body.pos.x >> body.pos.z >> body.yaw >> body.pitch;
         body.pos.y = 1.65f + floorAt(body.pos.x, body.pos.z);
         look = pick(body.pos, body.forward());
+      } else if (cmd == "hour") {  // time of day for the light
+        hour = std::stof(rest);
       } else if (cmd == "yaw") {  // passes when we look in a direction between the two
         float lo, hi;
         arg >> lo >> hi;

@@ -1,0 +1,34 @@
+// The cabin itself: measurements in metres, what you bump into, furniture and lamps.
+// x points right, y up, and -z towards the TV wall.
+#pragma once
+#include <vector>
+
+#include "mesh.h"
+
+namespace cabin {
+
+constexpr float kX0 = -6.5f, kX1 = 6.5f, kZ0 = -4, kZ1 = 4.2f, kCeil = 2.9f;
+constexpr float kTvW = 2.8f, kTvH = kTvW * 9 / 16;
+constexpr V3 kTv{0, 1.72f, kZ0 + 0.16f};
+constexpr float kBayW = 1.06f, kShelfZ = -2.95f, kShelfX = kX0 + 0.36f;
+constexpr int kBays = 6, kCols = 6, kRows = 5;
+constexpr V3 kOak{0.84f, 0.67f, 0.49f}, kDark{0.62f, 0.45f, 0.32f}, kGreen{0.25f, 0.95f, 0.5f}, kBlack{0.10f, 0.10f, 0.11f};
+
+struct Solid { float x0, z0, x1, z1; };
+const std::vector<Solid>& solids();
+float floorAt(float x, float z);
+
+struct Lamp {
+  V3 pos, dir, color;  // linear, at one metre
+  float spread;        // half angle in radians
+  bool outside = false;
+};
+constexpr int kLamps = 6;
+const Lamp* lamps();
+
+void buildRoom(Mesh& m);
+
+// A row of books to fill shelf space that no app uses.
+void books(Mesh& m, int bay, int row, uint32_t seed);
+
+}  // namespace cabin

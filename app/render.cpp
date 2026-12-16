@@ -12,46 +12,11 @@
 namespace cabin {
 namespace {
 
-const char* kBoxVS = R"(#version 300 es
-uniform mat4 vp; uniform vec3 center,size; out vec3 wp; out vec3 n;
-void main(){
-  int f=gl_VertexID/6, c=gl_VertexID%6;
-  vec2 q=vec2(c==1||c==2||c==4?1.:-1., c==2||c==4||c==5?1.:-1.);
-  float s=(f&1)==1?1.:-1.; int a=f/2;
-  vec3 p=a==0?vec3(s,q):a==1?vec3(q.x,s,q.y):vec3(q,s);
-  n=a==0?vec3(s,0,0):a==1?vec3(0,s,0):vec3(0,0,s);
-  wp=center+p*size*.5; gl_Position=vp*vec4(wp,1);
-})";
-const char* kBoxFS = R"(#version 300 es
-precision highp float; in vec3 wp; in vec3 n; out vec4 o;
-uniform vec3 color,tvPos,center,size; uniform int mat; uniform sampler2D tv;
-float h(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-vec3 lamp(vec3 p,vec3 c){vec3 d=p-wp;float r=dot(d,d);return c*max(dot(n,d)/sqrt(r),0.)/(1.+.6*r);}
-void main(){
-  vec3 c=color;
-  if(mat==2){o=vec4(c,1);return;}
-  if(mat==1){ // planks along the long in-plane axis
-    vec2 u=abs(n.y)>.5?wp.zx:abs(n.x)>.5?wp.yz:wp.yx;
-    float row=floor(u.x/.16); vec2 b=vec2(row,floor((u.y+h(vec2(row,3.))*1.7)/1.7));
-    float grain=h(floor(vec2(u.x*160.,u.y*5.+b.y*9.)));
-    float e=fract(u.x/.16); float seam=smoothstep(0.,.04,e)*smoothstep(1.,.96,e);
-    c*=mix(.78,1.12,h(b))*mix(.94,1.04,grain)*mix(.6,1.,seam);
-  }
-  vec3 l=mix(vec3(.20,.16,.13),vec3(.46,.44,.43),n.y*.5+.5);
-  l+=vec3(1.,.86,.66)*.42*max(dot(n,normalize(vec3(-.35,.8,-.45))),0.);
-  l+=lamp(vec3(0,2.7,.6),vec3(1.5,1.1,.75))+lamp(vec3(4.6,2.1,-2.1),vec3(1.5,.95,.5))+lamp(vec3(5.4,1.9,2.4),vec3(.35,.8,.5));
-  if(wp.z<-4.1) l+=vec3(.5,.5,.42);
-  vec3 g=textureLod(tv,vec2(.5),20.).rgb; l+=lamp(tvPos,g*g*4.);
-  vec3 d=abs(wp-center)/(size*.5+1e-4); d=mix(d,vec3(0),abs(n));
-  c*=mix(1.,.86,pow(max(d.x,max(d.y,d.z)),16.));
-  vec3 x=c*c*l; x=x/(x+.75)*1.6; o=vec4(sqrt(clamp(x,0.,1.)),1);
-})";
 const char* kQuadVS = R"(#version 300 es
-uniform mat4 vp; uniform vec3 c,r,u; out vec2 uv;
-void main(){vec2 p=vec2(gl_VertexID&1,(gl_VertexID>>1)&1);uv=vec2(p.x,1.-p.y);
- gl_Position=vp*vec4(c+r*(p.x*2.-1.)+u*(p.y*2.-1.),1);})";
+uniform vec4 rect; out vec2 uv;
+void main(){uv=vec2(gl_VertexID&1,(gl_VertexID>>1)&1);gl_Position=vec4(rect.xy+rect.zw*uv,0,1);})";
 const char* kQuadFS = R"(#version 300 es
-precision mediump float; in vec2 uv; uniform sampler2D t; uniform vec4 mul; out vec4 o;
+precision mediump float; in vec2 uv; uniform sampler2D t; uniform float mul; out vec4 o;
 void main(){o=texture(t,uv)*mul;})";
 
 GLuint link(const char* vs, const char* fs, std::string* err) {
@@ -87,9 +52,17 @@ void rounded(cairo_t* c, double x, double y, double w, double h, double r) {
   cairo_close_path(c);
 }
 
-PangoLayout* layoutFor(cairo_t* c, const std::string& s, int px) {
+void glassPanel(cairo_t* c, double w, double h, double r) {
+  rounded(c, .5, .5, w - 1, h - 1, r);
+  cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, 0, h);
+  cairo_pattern_add_color_stop_rgba(g, 0, .17, .13, .10, .88), cairo_pattern_add_color_stop_rgba(g, 1, .09, .07, .06, .92);
+  cairo_set_source(c, g), cairo_fill_preserve(c), cairo_pattern_destroy(g);
+  cairo_set_source_rgba(c, 1, .85, .65, .22), cairo_set_line_width(c, 1), cairo_stroke(c);
+}
+
+PangoLayout* layoutFor(cairo_t* c, const std::string& s, int px, bool bold = true) {
   PangoLayout* l = pango_cairo_create_layout(c);
-  PangoFontDescription* d = pango_font_description_from_string("Sans Bold");
+  PangoFontDescription* d = pango_font_description_from_string(bold ? "Sans Bold" : "Sans Medium");
   pango_font_description_set_absolute_size(d, px * PANGO_SCALE);
   pango_layout_set_font_description(l, d);
   pango_font_description_free(d);
@@ -139,80 +112,28 @@ bool Aabb::hit(V3 o, V3 d, float* t) const {
 }
 
 bool Renderer::init(std::string* err) {
-  boxProg_ = link(kBoxVS, kBoxFS, err);
-  quadProg_ = link(kQuadVS, kQuadFS, err);
-  if (!boxProg_ || !quadProg_) return false;
-  auto b = [&](const char* n) { return glGetUniformLocation(boxProg_, n); };
-  auto q = [&](const char* n) { return glGetUniformLocation(quadProg_, n); };
-  bVP_ = b("vp"), bCenter_ = b("center"), bSize_ = b("size"), bColor_ = b("color"), bMat_ = b("mat"), bTv_ = b("tv"), bTvPos_ = b("tvPos");
-  qVP_ = q("vp"), qC_ = q("c"), qR_ = q("r"), qU_ = q("u"), qMul_ = q("mul");
+  if (!(prog_ = link(kQuadVS, kQuadFS, err))) return false;
+  uRect_ = glGetUniformLocation(prog_, "rect"), uMul_ = glGetUniformLocation(prog_, "mul");
   glGenVertexArrays(1, &vao_);
   return true;
-}
-
-void Renderer::begin(const Camera& c, int w, int h, float fovY, GLuint tv, V3 tvPos) {
-  float f = 1 / std::tan(fovY / 2), a = float(w) / float(h), n = 0.03f, r = 60;
-  float sy = std::sin(c.yaw), cy = std::cos(c.yaw), sp = std::sin(c.pitch), cp = std::cos(c.pitch);
-  V3 R{cy, 0, sy}, F = c.forward(), U{-sy * sp, cp, cy * sp};
-  auto dot = [](V3 p, V3 q) { return p.x * q.x + p.y * q.y + p.z * q.z; };
-  float view[16] = {R.x, U.x, -F.x, 0, R.y, U.y, -F.y, 0, R.z, U.z, -F.z, 0, -dot(R, c.pos), -dot(U, c.pos), dot(F, c.pos), 1};
-  for (int i = 0; i < 4; ++i) {
-    float* v = view + i * 4;
-    vp_[i * 4] = v[0] * f / a;
-    vp_[i * 4 + 1] = v[1] * f;
-    vp_[i * 4 + 2] = v[2] * (r + n) / (n - r) + v[3] * 2 * r * n / (n - r);
-    vp_[i * 4 + 3] = -v[2];
-  }
-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
-  glViewport(0, 0, w, h);
-  glClearColor(0.62f, 0.76f, 0.86f, 1);
-  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-  glEnable(GL_DEPTH_TEST);
-  glDisable(GL_CULL_FACE);
-  glDisable(GL_BLEND);
-  glBindVertexArray(vao_);
-  glUseProgram(boxProg_);
-  glUniformMatrix4fv(bVP_, 1, GL_FALSE, vp_);
-  glUniform1i(bTv_, 1);
-  glUniform3f(bTvPos_, tvPos.x, tvPos.y, tvPos.z);
-  glActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, tv);
-  glActiveTexture(GL_TEXTURE0);
-}
-
-void Renderer::box(V3 c, V3 s, V3 col, Material m) {
-  glUseProgram(boxProg_);
-  glUniform3f(bCenter_, c.x, c.y, c.z);
-  glUniform3f(bSize_, s.x, s.y, s.z);
-  glUniform3f(bColor_, col.x, col.y, col.z);
-  glUniform1i(bMat_, m);
-  glDrawArrays(GL_TRIANGLES, 0, 36);
-}
-
-void Renderer::quad(GLuint tex, V3 c, V3 r, V3 u, float k, float a) {
-  glUseProgram(quadProg_);
-  glUniformMatrix4fv(qVP_, 1, GL_FALSE, vp_);
-  glUniform3f(qC_, c.x, c.y, c.z);
-  glUniform3f(qR_, r.x, r.y, r.z);
-  glUniform3f(qU_, u.x, u.y, u.z);
-  glUniform4f(qMul_, k, k, k, a);
-  glBindTexture(GL_TEXTURE_2D, tex);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
 void Renderer::overlay(int w, int h) {
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, w, h);
-  glDisable(GL_DEPTH_TEST);
-  glEnable(GL_BLEND);
-  glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  glDisable(GL_DEPTH_TEST), glDisable(GL_CULL_FACE);
+  glEnable(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+  glActiveTexture(GL_TEXTURE0);
   glBindVertexArray(vao_);
-  float m[16] = {2.f / w, 0, 0, 0, 0, -2.f / h, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1};
-  std::copy(m, m + 16, vp_);
+  glUseProgram(prog_);
+  w_ = w, h_ = h;
 }
 
 void Renderer::sprite(GLuint tex, float x, float y, float w, float h, float a) {
-  quad(tex, {x + w / 2, y + h / 2, 0}, {w / 2, 0, 0}, {0, -h / 2, 0}, a, a);
+  glUniform4f(uRect_, x / float(w_) * 2 - 1, 1 - y / float(h_) * 2, w / float(w_) * 2, -h / float(h_) * 2);
+  glUniform1f(uMul_, a);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
 void Renderer::blitFit(GLuint tex, int tw, int th, int w, int h) {
@@ -238,6 +159,7 @@ void Renderer::paint(Tex& t, int w, int h, const std::function<void(cairo_t*)>& 
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
   glGenerateMipmap(GL_TEXTURE_2D);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+  glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8);  // ignored where unsupported
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   cairo_surface_destroy(s);
@@ -252,68 +174,137 @@ Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
     for (auto& [k, t] : cache_) glDeleteTextures(1, &t.id);
     cache_.clear();
   }
-  int w = 1, h = 1, pad = pill ? px * 2 / 3 : 2;
+  // Pieces of plain text and [keys].
+  struct Piece { std::string s; bool key; int w = 0; };
+  std::vector<Piece> pieces;
+  for (size_t i = 0; pill && i < s.size();) {
+    size_t a = s.find('[', i), b = a == std::string::npos ? a : s.find(']', a);
+    if (b == std::string::npos || b - a > 12) break;
+    if (a > i) pieces.push_back({s.substr(i, a - i), false});
+    pieces.push_back({s.substr(a + 1, b - a - 1), true});
+    i = b + 1;
+    if (s.find('[', i) == std::string::npos) { if (i < s.size()) pieces.push_back({s.substr(i), false}); break; }
+  }
+  if (pieces.empty()) pieces.push_back({s, false});
+  int w = 0, h = 1, pad = pill ? px * 4 / 5 : 2, kp = px * 2 / 5;
   cairo_surface_t* probe = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
   cairo_t* pc = cairo_create(probe);
-  PangoLayout* l = layoutFor(pc, s, px);
-  pango_layout_get_pixel_size(l, &w, &h);
-  g_object_unref(l);
+  for (auto& p : pieces) {
+    PangoLayout* l = layoutFor(pc, p.s, px, !pill);
+    int ph;
+    pango_layout_get_pixel_size(l, &p.w, &ph);
+    w += p.w + (p.key ? kp * 2 : 0), h = std::max(h, ph);
+    g_object_unref(l);
+  }
   cairo_destroy(pc);
   cairo_surface_destroy(probe);
+  w = std::clamp(w, 1, 2048);
   Tex t;
-  paint(t, std::min(w, 2048) + pad * 2, h + pad, [&](cairo_t* c) {
-    if (pill) {
-      rounded(c, 0, 0, std::min(w, 2048) + pad * 2, h + pad, (h + pad) / 2.0);
-      cairo_set_source_rgba(c, 0.07, 0.05, 0.04, 0.82);
-      cairo_fill(c);
+  paint(t, w + pad * 2, h + pad, [&](cairo_t* c) {
+    if (pill) glassPanel(c, w + pad * 2, h + pad, (h + pad) / 2.0);
+    double x = pad;
+    for (auto& p : pieces) {
+      if (p.key) {
+        rounded(c, x, pad / 2.0 - px * .08, p.w + kp * 2, h + px * .16, px * .3);
+        cairo_set_source_rgba(c, 1, .93, .80, .95), cairo_fill(c);
+        x += kp;
+      }
+      if (p.key) cairo_set_source_rgb(c, .16, .11, .07);
+      else cairo_set_source_rgb(c, 1, .97, .92);
+      cairo_move_to(c, x, pad / 2.0);
+      PangoLayout* l = layoutFor(c, p.s, px, !pill || p.key);
+      pango_cairo_show_layout(c, l);
+      g_object_unref(l);
+      x += p.w + (p.key ? kp : 0);
     }
-    cairo_set_source_rgb(c, 1, 0.97, 0.9);
-    cairo_move_to(c, pad, pad / 2.0);
-    PangoLayout* t2 = layoutFor(c, s, px);
-    pango_cairo_show_layout(c, t2);
-    g_object_unref(t2);
   });
   return cache_[key] = t;
+}
+
+Renderer::Tex Renderer::card(const Card& k, float s) {
+  std::string key = std::to_string(s) + k.title + '\n' + std::to_string(k.sel) + (k.typing ? "t" : "");
+  for (auto& r : k.rows) key += '\n' + r;
+  if (key == cardKey_) return card_;
+  cardKey_ = key;
+  double w = 600 * s, pad = 14 * s, head = 64 * s, row = 46 * s, h = head + double(k.rows.size()) * row + (k.rows.empty() ? 0 : pad);
+  paint(card_, int(w), int(h), [&](cairo_t* c) {
+    glassPanel(c, w, h, 20 * s);
+    auto put = [&](const std::string& t, int px, bool bold, double x, double y, double wide) {
+      PangoLayout* l = layoutFor(c, t, px, bold);
+      pango_layout_set_width(l, int(wide * PANGO_SCALE)), pango_layout_set_height(l, -1), pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+      int th;
+      pango_layout_get_pixel_size(l, nullptr, &th);
+      cairo_move_to(c, x, y - th / 2.0);
+      pango_cairo_show_layout(c, l);
+      g_object_unref(l);
+    };
+    double x = pad * 1.8;
+    if (k.typing) {  // magnifying glass
+      cairo_set_source_rgba(c, 1, .80, .50, .95), cairo_set_line_width(c, 2.6 * s);
+      cairo_arc(c, x + 8 * s, head / 2 - 2 * s, 7.5 * s, 0, 2 * M_PI), cairo_stroke(c);
+      cairo_move_to(c, x + 13.5 * s, head / 2 + 3.5 * s), cairo_line_to(c, x + 20 * s, head / 2 + 10 * s), cairo_stroke(c);
+      x += 34 * s;
+    }
+    bool hint = k.typing && k.title.empty();
+    cairo_set_source_rgba(c, 1, .97, .92, hint ? .5 : 1);
+    put(hint ? "Type to find an app" : k.title + (k.typing ? "▏" : ""), int(23 * s), !k.typing, x, head / 2, w - x - pad);
+    cairo_set_source_rgba(c, 1, .9, .75, .14), cairo_rectangle(c, pad, head - s, w - pad * 2, s), cairo_fill(c);
+    for (size_t i = 0; i < k.rows.size(); ++i) {
+      double y = head + pad / 2 + double(i) * row;
+      bool on = int(i) == k.sel;
+      if (on) {
+        rounded(c, pad * .7, y + 2 * s, w - pad * 1.4, row - 4 * s, 11 * s);
+        cairo_set_source_rgba(c, .96, .66, .33, .26), cairo_fill_preserve(c);
+        cairo_set_source_rgba(c, 1, .78, .48, .55), cairo_set_line_width(c, s), cairo_stroke(c);
+      }
+      cairo_set_source_rgba(c, 1, .97, .92, on ? 1 : .80);
+      put(k.rows[i], int(19 * s), on, pad * 1.8, y + row / 2, w - pad * 3.6);
+    }
+  });
+  return card_;
 }
 
 Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::string& tag, const std::string& icon) {
   std::string key = "c" + tag + "\n" + title;
   if (auto it = cache_.find(key); it != cache_.end()) return it->second;
   Tex t;
-  paint(t, 192, 256, [&](cairo_t* c) {
-    cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, 192, 256);
-    cairo_pattern_add_color_stop_rgb(g, 0, col.x, col.y, col.z);
-    cairo_pattern_add_color_stop_rgb(g, 1, col.x * 0.45, col.y * 0.45, col.z * 0.45);
-    cairo_set_source(c, g);
-    cairo_paint(c);
-    cairo_pattern_destroy(g);
-    if (icon.empty() || !drawIcon(c, icon, 50, 118, 108)) {
-      cairo_set_source_rgba(c, 1, 1, 1, 0.16);
-      cairo_arc(c, 103, 172, 56, 0, 2 * M_PI);
-      cairo_arc_negative(c, 103, 172, 14, 2 * M_PI, 0);
-      cairo_fill(c);
+  constexpr double W = 228, H = 320;
+  paint(t, int(W), int(H), [&](cairo_t* c) {
+    cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, W * .6, H);
+    cairo_pattern_add_color_stop_rgb(g, 0, std::min(1.f, col.x * 1.25f), std::min(1.f, col.y * 1.25f), std::min(1.f, col.z * 1.25f));
+    cairo_pattern_add_color_stop_rgb(g, 1, col.x * .42, col.y * .42, col.z * .42);
+    cairo_set_source(c, g), cairo_paint(c), cairo_pattern_destroy(g);
+    cairo_set_source_rgba(c, 1, 1, 1, .07);  // sweeping bands
+    for (int i = 0; i < 3; ++i) cairo_arc(c, W * 1.05, H * .12, 120 + i * 62, 0, 2 * M_PI), cairo_fill(c);
+    g = cairo_pattern_create_radial(W / 2 + 5, 122, 10, W / 2 + 5, 122, 104);
+    cairo_pattern_add_color_stop_rgba(g, 0, 1, 1, 1, .38), cairo_pattern_add_color_stop_rgba(g, 1, 1, 1, 1, 0);
+    cairo_set_source(c, g), cairo_paint(c), cairo_pattern_destroy(g);
+    if (icon.empty() || !drawIcon(c, icon, W / 2 + 5 - 66, 56, 132)) {
+      cairo_set_source_rgba(c, 1, 1, 1, .3);
+      cairo_arc(c, W / 2 + 5, 122, 60, 0, 2 * M_PI), cairo_arc_negative(c, W / 2 + 5, 122, 15, 2 * M_PI, 0), cairo_fill(c);
     }
-    cairo_set_source_rgba(c, 0, 0, 0, 0.45);
-    cairo_rectangle(c, 0, 0, 14, 256);
-    cairo_fill(c);
+    cairo_set_source_rgba(c, .05, .04, .05, .62), cairo_rectangle(c, 0, 222, W, H - 222), cairo_fill(c);
     cairo_set_source_rgb(c, 1, 1, 1);
-    cairo_move_to(c, 24, 14);
-    PangoLayout* l = layoutFor(c, title, 27);
-    pango_layout_set_width(l, 158 * PANGO_SCALE);
-    pango_layout_set_height(l, 100 * PANGO_SCALE);
-    pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
-    pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+    PangoLayout* l = layoutFor(c, title, 29);
+    pango_layout_set_width(l, int((W - 30) * PANGO_SCALE)), pango_layout_set_height(l, -2);
+    pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR), pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END), pango_layout_set_alignment(l, PANGO_ALIGN_CENTER);
+    int th;
+    pango_layout_get_pixel_size(l, nullptr, &th);
+    cairo_move_to(c, 20, 222 + (H - 222 - th) / 2);
     pango_cairo_show_layout(c, l);
     g_object_unref(l);
+    cairo_set_source_rgba(c, 0, 0, 0, .38), cairo_rectangle(c, 0, 0, 11, H), cairo_fill(c);  // hinge
+    cairo_set_source_rgba(c, 1, 1, 1, .25), cairo_rectangle(c, 11, 0, 2, H), cairo_fill(c);
+    g = cairo_pattern_create_linear(0, 0, W, H * .7);  // light on the plastic
+    for (auto [at, al] : {std::pair{0., .20}, std::pair{.30, .05}, std::pair{.305, 0.}, std::pair{1., 0.}}) cairo_pattern_add_color_stop_rgba(g, at, 1, 1, 1, al);
+    cairo_set_source(c, g), cairo_paint(c), cairo_pattern_destroy(g);
     if (!tag.empty()) {
-      cairo_set_source_rgba(c, 0, 0, 0, 0.6);
-      cairo_arc(c, 164, 228, 23, 0, 2 * M_PI);
-      cairo_fill(c);
+      cairo_set_source_rgba(c, .10, .62, .34, 1), cairo_arc(c, W - 32, 32, 24, 0, 2 * M_PI), cairo_fill(c);
       cairo_set_source_rgb(c, 1, 1, 1);
-      l = layoutFor(c, tag, 32);
-      int tw, th;
+      l = layoutFor(c, tag, 33);
+      int tw;
       pango_layout_get_pixel_size(l, &tw, &th);
-      cairo_move_to(c, 164 - tw / 2.0, 228 - th / 2.0);
+      cairo_move_to(c, W - 32 - tw / 2.0, 32 - th / 2.0);
       pango_cairo_show_layout(c, l);
       g_object_unref(l);
     }
