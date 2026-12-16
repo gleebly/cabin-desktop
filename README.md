@@ -55,7 +55,7 @@ young: keep another desktop installed next to it.
 |---|---|
 | Walking | `WASD`, mouse or arrow keys to look, `Shift` to run, `E` or click to interact. In a window, `Esc` frees the mouse |
 | Shelf | Scroll to page through a full category |
-| Coffee table | `E` puts that app on the TV, `X` closes it |
+| Coffee table | Nine places for apps, and a pile on `0` for all others. `1` to `9` bring one to the TV from anywhere in the room, `0` goes through the pile. Look at a case: `E` shows it, `M` picks it up to swap it with another, `X` closes it |
 | TV | `E` to use it, `F` to go straight to fullscreen, scroll for volume |
 | Patio door | `E` opens and closes it |
 | Front door | `E` to lock, sleep, log out, restart or shut down |
@@ -63,7 +63,7 @@ young: keep another desktop installed next to it.
 | Bazaar | `E` opens the shop: type to search, `Enter` installs or opens, `Del` removes, `Tab` for installed programs and updates, or use the mouse |
 | Couch | `E` to sit down, walk to stand up |
 | TV bench | Background apps show their tray icons here: `E` opens one, `X` shows its menu |
-| Using the TV | `Ctrl+1`-`5` switch app, `Super+F` fullscreen, `Ctrl+Esc` stand up |
+| Using the TV | `Ctrl+1` to `9` switch app, `Ctrl+0` goes through the pile, `Ctrl+Shift` and a number moves the app there, `Super+F` fullscreen, `Ctrl+Esc` stand up |
 | Side monitors | `Super+Left` or `Super+Right` sends the app you use one monitor over, or the case you look at on the coffee table. It stays there while you walk. At the TV the mouse crosses all monitors; click an app to type in it |
 | Anywhere | Tap `Super` and type to find an app, switch to one, or shut down (`/` also works while walking) |
 | Anywhere | `Super+L` locks; volume and media keys work |

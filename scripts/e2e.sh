@@ -70,45 +70,68 @@ hold W
 wait 900
 release W
 deep -4.6 -4.4
-# Five slots, then two waiting; the waiting ones must not have started
-run alacritty
-run alacritty
-run alacritty
-run alacritty
-run alacritty -T sixth
-run alacritty -T seventh
-until windows=5
-until waiting=2
-stand 0.9 0.8 -0.7 -0.6
-wait 300
+# Nine places, and the others on the pile, running too
+$(for _ in {2..9}; do echo run alacritty; done)
+run alacritty -T tenth
+run alacritty -T eleventh
+run alacritty -T twelfth
+until windows=12
+until pile=3
+stand 0.55 1.0 -0.42 -0.62
+wait 900
 shot $out/table.png
 stand 0 -1 0 0
 press E
 wait 700
-press ctrl+3
+# 0 goes through the pile from the top down
+press ctrl+1
+press ctrl+0
+until title=twelfth
+press ctrl+0
+until title=eleventh
+# Swap it with what is on 3. It stays on the TV
+press ctrl+shift+3
 until active=3
+until title=eleventh
+until pile=3
+press ctrl+1
+until active=1
+press ctrl+3
+until title=eleventh
+wait 500
+# Closed: the top of the pile takes the place
 type exit
 press Return
-until waiting=1
-until windows=5
-until title=sixth
+until windows=11
+until pile=2
+until active=3
+until title=twelfth
 wait 500
 # A client dying without cleanup frees its slot too
 type kill -9 \$PPID
 press Return
-until waiting=0
-until title=seventh
-until windows=5
+until windows=10
+until pile=1
 press ctrl+Escape
-# A program that cannot start must not hold the slot it is promoted into
-run /no/such/program
-until waiting=1
-press E
 wait 700
-type exit
-press Return
-until waiting=0
-until slots=4
+# By hand: pick up 7, put it down on 2
+stand -0.3 1.0 0 -0.915
+wait 100
+look Move
+press M
+wait 100
+look Leave it here
+stand -0.3 1.0 0 -0.738
+wait 100
+look Swap with
+press E
+wait 100
+toast swapped places
+wait 700
+# A program that cannot start takes no place
+run /no/such/program
+wait 200
+until slots=10
 state
 quit
 S
@@ -117,4 +140,4 @@ check() { [[ $(cat "$out/$1" 2>/dev/null) == $2 ]] && echo "ok   $3" || { echo "
 check typed "fF1" "typed text reaches the app, including f and 1"
 check typed-full "full" "typing works in fullscreen"
 check mouse "\[<0;*" "mouse clicks reach the app: $(cat -v "$out/mouse")"
-echo "ok   slots, queue, switching, crash recovery"
+echo "ok   places, pile, swapping, crash recovery"

@@ -101,10 +101,9 @@ waits until it is done.
      | scanDesktopApps, execToArgv                     | in a terminal
      +---------------------+---------------------------+
                            v
-                    SlotTable.place() --- full? ---> waiting pile (not started)
-                           |                              | a slot frees up
-                           v                              |
-                    posix_spawn  <------------------------+
+                    SlotTable.place() --- 1 to 9 taken? ---> top of the pile
+                           v
+                    posix_spawn
                     WAYLAND_DISPLAY=wayland-N
                            |
  ==========================|================================ process boundary ==
@@ -169,7 +168,7 @@ to the host's PipeWire server.
 
 **Two conflicts in the original brief.** Plain `F` cannot toggle fullscreen while
 an app has the keyboard, or nobody could type the letter f; hence `Super+F`, with
-`--bare-f` for the literal behaviour. `Ctrl+1`-`5` is implemented as specified, but
+`--bare-f` for the literal behaviour. `Ctrl+1` to `0` is implemented as specified, but
 it does shadow browser tab switching. `Super+1`-`5` would avoid that.
 
 ### Cursor mapping
@@ -252,8 +251,11 @@ not been measured.
 - A window belongs to the slot whose process is its ancestor. Otherwise (second
   windows, apps that detach) it takes a free slot of its own.
 - Dialogs with a parent are drawn over it and use no slot.
-- When all five are taken, new launches wait in order and **are not started**
-  until a slot frees. A running app's extra window also waits, already running.
+- Places 1 to 9 fill first; what comes after lies on the pile, the latest on top, and
+  runs like the others. When a place frees up, the top of the pile moves there.
+- `put()` is every rearrangement: to a place (swapping with what is there) or onto the
+  pile. Screens keep showing the same app. `arrange()` sees that a case lies elsewhere
+  than before and lets it glide there.
 - When an app replaces its window, as games do at start-up, it keeps its slot.
 - An app that exits without ever showing a window gives its slot back after 3 s.
 - Hidden apps get one frame callback per second: they keep running without

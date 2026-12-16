@@ -29,14 +29,15 @@ shot $out/door.png
 sh notify-send "Backup finished" "All <b>42</b> files &amp; folders" &
 wait 400
 toast Backup finished: All 42 files & folders
-# A password prompt goes on the TV even when all five slots are taken
+# A password prompt goes on the TV even when all places are taken
 run $out/stubborn
 until windows=1
+$(for k in {1..5}; do echo "run $tc $out/more$k"; done)
 run $tc $out/a
 run $tc $out/b
 run $tc $out/c
 run $tc $out/d
-until windows=5
+until windows=10
 stand 0 -1 0 0
 press E
 wait 800

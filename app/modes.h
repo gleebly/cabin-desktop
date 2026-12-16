@@ -9,7 +9,7 @@ enum class Key { Other, E, F, Escape, Digit };  // only keys the shell cares abo
 
 struct KeyPress {
   Key key = Key::Other;
-  int digit = 0;  // 1..5 when key == Digit
+  int digit = 0;  // 1 to 9, or 10 for the 0 key, when key == Digit
   bool ctrl = false, super = false;
 };
 

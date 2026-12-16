@@ -41,15 +41,34 @@ int main() {
   // Coffee table
   SlotTable t;
   auto app = [](const char* n) { AppCase c; c.name = n; return c; };
-  for (int i = 0; i < 5; ++i) CHECK(t.place(app("x")) == i);
-  CHECK(t.active == 0);
-  CHECK(t.place(app("six")) == -1 && t.place(app("seven")) == -1 && t.waiting.size() == 2);
-  CHECK(t.remove(2) && t.slots[2]->name == "six" && t.waiting.size() == 1);
-  CHECK(t.show(2) && t.remove(2) && t.slots[2]->name == "seven" && t.active == 2);
-  CHECK(!t.remove(2) && t.active == 1);
-  CHECK(!t.show(2) && !t.show(9) && t.active == 1);
-  for (int i : {0, 1, 3, 4}) t.remove(i);
+  constexpr int P = SlotTable::kPile;
+  auto at = [&](int i) { return t.slots[size_t(i)] ? t.slots[size_t(i)]->name : "-"; };
+  const char* names[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9"};
+  for (int i = 0; i < 9; ++i) CHECK(t.place(app(names[i])) == i);
+  CHECK(t.active == 0 && !t.showPile());
+  for (auto* n : {"a", "b", "c"}) CHECK(t.place(app(n)) == P);  // the latest lies on top
+  CHECK(t.piled() == 3 && at(P) == "c" && at(P + 2) == "a" && t.active == 0);
+  CHECK(t.showPile() && at(t.active) == "c" && t.showPile() && at(t.active) == "b" && t.showPile() && at(t.active) == "a" && t.showPile() && at(t.active) == "c");
+  t.showPile(), t.put(t.active, 2);  // swap: the TV keeps its app
+  CHECK(at(2) == "b" && t.active == 2 && at(P + 1) == "3" && t.piled() == 3);
+  t.put(0, 1);
+  CHECK(at(0) == "2" && at(1) == "1" && t.active == 2);
+  t.put(P + 2, P);
+  CHECK(at(P) == "a" && at(P + 1) == "c" && at(P + 2) == "3");
+  t.put(1, P);  // off its place and onto the pile
+  CHECK(at(P) == "1" && t.piled() == 4 && at(1) == "-");
+  t.put(P + 1, 1);  // and one from the middle takes it
+  CHECK(at(1) == "a" && t.piled() == 3 && at(P + 1) == "c" && at(P + 2) == "3");
+  t.remove(2);  // closed: the top of the pile moves up, also on the TV
+  CHECK(at(2) == "1" && t.active == 2 && t.piled() == 2 && at(P) == "c");
+  t.show(P), t.remove(P);
+  CHECK(at(P) == "3" && t.active == P && t.piled() == 1);
+  t.remove(P);
+  CHECK(t.piled() == 0 && t.active == 8 && !t.show(P));
+  for (int i = 8; i >= 0; --i) t.remove(i);
   CHECK(t.active == -1 && t.activeWindow() == 0);
+  for (int i = 0; i < SlotTable::kSlots; ++i) CHECK(t.place(app("x")) >= 0);
+  CHECK(t.place(app("x")) == -1);
 
   // Modes
   auto settle = [](ModeMachine& m) { for (int i = 0; i < 200; ++i) m.tick(0.016f); };
@@ -108,9 +127,9 @@ int main() {
     CHECK(t.on(-1) < 0 && t.active == 1 && t.at == 0);                    // monitor unplugged: its app comes back
     t.remove(1);
     CHECK(t.typing() < 0 && t.at == 0);
-    for (uint32_t i = 0; i < 6; ++i) t.place(app("b", i + 1));
+    for (uint32_t i = 0; i < SlotTable::kPlaces + 1; ++i) t.place(app("b", i + 1));
     t.show(0), t.move(1), t.remove(0);
-    CHECK(t.slots[0] && t.on(1) < 0);  // a waiting app moves into the slot, not onto the monitor
+    CHECK(t.slots[0] && t.on(1) < 0);  // the one from the pile moves into the place, not onto the monitor
   }
 
   std::printf("%d checks, %d failed\n", checks, fails);

@@ -215,7 +215,7 @@ class Cabin {
   int stocked = 0;
   float lift = 0, hour = -1;  // of the case looked at; fixed time of day if >= 0
   Target lifted;
-  struct { V3 from; double start = -9; } flight[SlotTable::kSlots];  // cases on their way to the table
+  uint32_t carrying = 0;  // the case being moved to another place, by AppCase::id
   std::string clockText;
   int w = 0, h = 0;
   Camera body{{-3.9f, 1.65f, 3.5f}, .48f, -.05f};
@@ -479,16 +479,9 @@ class Cabin {
     return spawn(c);
   }
 
-  void startSlot(int i) {
-    while (table.slots[i] && !table.slots[i]->pid && !table.slots[i]->argv.empty()) {
-      pid_t pid = spawn(*table.slots[i]);
-      if (pid > 0) { table.slots[i]->pid = pid; return; }
-      table.remove(i);  // may promote another case, which then gets its turn
-    }
-  }
   void freeSlot(int i) {
-    if (table.remove(i)) startSlot(i);
-    if (!table.anyShown() && sysWins.empty()) modes.leave();  // a promoted app may still be loading; wait for it
+    table.remove(i);
+    if (!table.anyShown() && sysWins.empty()) modes.leave();
   }
 
   void launch(std::string name, std::vector<std::string> argv, std::string dir = "", std::string icon = "") {
@@ -498,11 +491,13 @@ class Cabin {
     c.argv = std::move(argv);
     c.dir = std::move(dir);
     c.icon = icons.find(icon);
+    pid_t pid = spawn(c);
+    if (pid <= 0) return;
+    c.pid = pid;
     int i = table.place(std::move(c));
-    if (i < 0) { say("Table is full: " + name + " will start when a slot frees up"); return; }
+    if (i < 0) { kill(pid, SIGTERM), say("That is too many apps. Close some first"); return; }
     table.show(i);
-    startSlot(i);
-    if (table.slots[i]) say("Starting " + name + " in slot " + std::to_string(i + 1));
+    say("Starting " + name + (i < SlotTable::kPile ? " on " + SlotTable::label(i) : ", on top of the pile (0)"));
   }
   void launchInTerminal(const std::string& name, std::vector<std::string> cmd, const std::string& dir = "", const std::string& icon = "utilities-terminal") {
     const char* pref = getenv("CABIN_TERMINAL");
@@ -517,14 +512,13 @@ class Cabin {
     say("No terminal found; set CABIN_TERMINAL");
   }
   void launchApp(const DesktopApp& a) {
-    bool had[SlotTable::kSlots];
-    for (int i = 0; i < SlotTable::kSlots; ++i) had[i] = bool(table.slots[i]);
+    uint32_t before = table.lastId;
     runApp(a);
-    for (int i = 0; i < SlotTable::kSlots; ++i)  // its case flies from the shelf to the table
-      if (!had[i] && table.slots[i])
+    for (auto& s : table.slots)  // its case flies from the shelf to the table
+      if (s && s->id > before)
         for (int b = 0; b < kShelves; ++b)
           for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n)
-            if (apps[size_t(bays[b][page[b] * kPerPage + n])].id == a.id) flight[i] = {casePos(b, n) + V3{.09f, 0, 0}, now()};
+            if (apps[size_t(bays[b][page[b] * kPerPage + n])].id == a.id) s->flight = {casePos(b, n) + V3{.09f, 0, 0}, now()};
   }
   void runApp(const DesktopApp& a) {
     auto argv = execToArgv(a);
@@ -569,25 +563,16 @@ class Cabin {
     if (c.icon.empty()) c.icon = icons.find(cls);
     std::transform(cls.begin(), cls.end(), cls.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
     if (c.icon.empty()) c.icon = icons.find(cls);
-    table.place(c);  // if the table is full it joins the waiting pile, where it can be seen
+    if (table.place(c) < 0) wl.close(id), say("That is too many windows. Close some first");
   }
   void onUnmapped(WindowId id) {
     if (std::erase(sysWins, id)) {
       if (!shown() && !table.anyShown()) modes.leave();
       return;
     }
-    std::erase_if(table.waiting, [&](const AppCase& c) { return c.window == id; });
     int i = table.find([&](const AppCase& c) { return c.window == id; });
     if (i < 0) return;
-    auto& s = *table.slots[i];
-    s.window = 0;
-    s.goneAt = now();
-    // Games often open their real window before closing the first one.
-    auto next = std::find_if(table.waiting.begin(), table.waiting.end(), [&](const AppCase& c) { return c.window && c.pid == s.pid; });
-    if (next == table.waiting.end()) return;
-    s.window = next->window;
-    s.goneAt = -1;
-    table.waiting.erase(next);
+    table.slots[i]->window = 0, table.slots[i]->goneAt = now();  // reap() waits a moment: games often open another
   }
   void reap() {
     int status;
@@ -724,20 +709,28 @@ class Cabin {
     if (kc == SDLK_E) k.key = Key::E;
     else if (kc == SDLK_F) k.key = Key::F;
     else if (sc == SDL_SCANCODE_ESCAPE) k.key = Key::Escape;
-    else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_5) k.key = Key::Digit, k.digit = sc - SDL_SCANCODE_1 + 1;
+    else if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_0) k.key = Key::Digit, k.digit = sc - SDL_SCANCODE_1 + 1;
     Mode before = modes.mode();
+    if (k.key == Key::Digit && (held[SDL_SCANCODE_LSHIFT] || held[SDL_SCANCODE_RSHIFT]) && (k.ctrl || before == Mode::Walk)) {  // put the app there
+      moveCase(before == Mode::Walk && look.kind == Hit::Slot ? look.i : table.typing(), k.digit - 1);
+      return;
+    }
     syncFocus();  // a window may have appeared since the last frame
     switch (modes.press(k, look.kind == Hit::Tv)) {
       case Verdict::App: if (ev) wl.key(ev, true, ms()); break;
-      case Verdict::Slot: table.show(k.digit - 1); break;
+      case Verdict::Slot: showPlace(k.digit - 1); break;
       case Verdict::Consumed: break;
       case Verdict::World:
         if (k.key == Key::E) interact();
-        else if (k.key == Key::Digit && k.ctrl) table.show(k.digit - 1);
+        else if (k.key == Key::Digit) {
+          if (!showPlace(k.digit - 1)) say(k.digit > SlotTable::kPlaces ? "The pile is empty. Apps go there when places 1 to 9 are taken" : "Nothing on " + SlotTable::label(k.digit - 1) + " yet", 2.5);
+          else if (!k.ctrl) goToTv();
+        }
         else if (k.key == Key::Escape && !k.ctrl && !session) captured = !captured;  // a login session has nowhere else to go
         else if (kc == SDLK_SLASH) toggleSearch();
         else if (sc == SDL_SCANCODE_X && look.kind == Hit::Tray) tray.openMenu(size_t(look.i));
-        else if (sc == SDL_SCANCODE_X && look.kind == Hit::Slot) closeSlot(look.i);
+        else if (sc == SDL_SCANCODE_X && look.kind == Hit::Slot && !carrying) closeSlot(look.i);
+        else if (kc == SDLK_M) carrying = !carrying && look.kind == Hit::Slot && table.slots[look.i] ? table.slots[look.i]->id : 0;
         break;
     }
     if (before == Mode::Walk && modes.mode() != Mode::Walk) {
@@ -750,10 +743,29 @@ class Cabin {
     syncFocus();
   }
 
+  bool showPlace(int i) { return i < SlotTable::kPile ? table.show(i) : table.showPile(); }
+  int carried() const { return carrying ? table.find([&](auto& c) { return c.id == carrying; }) : -1; }
+  // To another place on the table. What was there goes to where this came from.
+  void moveCase(int i, int to) {
+    if (i < 0 || !table.slots[i]) { say("No app to move"); return; }
+    std::string name = table.slots[i]->name, other = to < SlotTable::kPile && to != i && table.slots[to] ? table.slots[to]->name : "";
+    table.put(i, to);
+    say(to >= SlotTable::kPile ? name + " is on the pile (0)" : other.empty() ? name + " is on " + SlotTable::label(to) : name + " and " + other + " swapped places", 2.5, true);
+  }
+  void pileMenu() {
+    std::vector<Item> m;
+    for (int i = SlotTable::kPile; i < SlotTable::kPile + std::min(table.piled(), 14); ++i)
+      m.push_back({table.slots[i]->name, [this, id = table.slots[i]->id] {
+                     int k = table.find([&](auto& c) { return c.id == id; });
+                     if (k >= 0) table.put(k, SlotTable::kPile), table.show(SlotTable::kPile), goToTv();
+                   }});
+    openMenu("On the pile", m);
+  }
+
   // Super+Left and Super+Right: the app in use goes one monitor over, the keyboard with it.
   void moveApp(int dir) {
     int i = modes.mode() == Mode::Walk && look.kind == Hit::Slot ? look.i : table.typing();
-    if (i < 0) { say("No app to move"); return; }
+    if (i < 0 || !table.slots[i]) { say("No app to move"); return; }
     table.show(i);
     if (!table.move(dir)) return;
     const char* where[] = {"on the left monitor", "on the TV", "on the right monitor"};
@@ -927,8 +939,6 @@ class Cabin {
     leaving = k;
     refused = Leave::None;
     leaveBy = now() + 8;
-    for (auto& c : table.waiting) if (c.window) wl.close(c.window);
-    std::erase_if(table.waiting, [](auto& c) { return !c.window; });
     for (int i = 0; i < SlotTable::kSlots; ++i) closeSlot(i);
     if (table.active >= 0) say("Closing apps...", 8);
   }
@@ -954,9 +964,17 @@ class Cabin {
   }
 
   void interact() {
+    if (int from = carried(); from >= 0) {
+      carrying = 0;
+      if (look.kind == Hit::Slot && look.i != from) moveCase(from, look.i);
+      return;
+    }
     switch (look.kind) {
       case Hit::Case: launchApp(apps[look.i]); break;
-      case Hit::Slot: table.show(look.i); break;
+      case Hit::Slot:
+        if (look.i == SlotTable::kPile && table.piled() > 1) pileMenu();
+        else table.show(look.i);
+        break;
       case Hit::Bazaar: std::fill(std::begin(held), std::end(held), false), bazaar.open(); break;
       case Hit::Sofa: sitDown(); break;
       case Hit::Bench: benchMenu(); break;
@@ -1136,7 +1154,14 @@ class Cabin {
     int col = n % kCols, row = n / kCols;
     return {kShelfX - .04f, 2.0f - float(row) * .33f, kShelfZ + kBayW * (float(bay) + 1) - .12f - float(col) * .164f};
   }
-  static V3 slotPos(int i) { return {-.62f + float(i) * .31f, .13f, -.02f}; }
+  // Where a case lies on the table: 1 to 5 in the back row as seen from the sofa, then
+  // 6 to 9 and the pile.
+  static constexpr float kCaseH = .0235f;
+  V3 slotPos(int i) const {
+    int k = std::min(i, SlotTable::kPile), under = i < SlotTable::kPile ? 0 : std::max(0, std::min(table.piled(), 14) - 1 - (i - SlotTable::kPile));
+    float skew = under ? .006f * float(under % 3 - 1) : 0;
+    return {-.60f + float(k % 5) * .30f + skew, .106f + float(under) * kCaseH, k < 5 ? -.297f : .092f};
+  }
 
   // Tray icons stand on the TV bench, either side of the soundbar.
   static V3 trayPos(int i) { return {(i < 4 ? .84f : -1.38f) + float(i % 4) * .18f, .57f, kZ0 + .34f}; }
@@ -1172,8 +1197,12 @@ class Cabin {
       for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n)
         test(Hit::Case, bays[b][page[b] * kPerPage + n], casePos(b, n), {.06f, .24f, .15f}, 3.2f, .1f);
     }
-    for (int i = 0; i < SlotTable::kSlots; ++i)
-      if (table.slots[i]) test(Hit::Slot, i, slotPos(i), {.26f, .12f, .34f}, 3, .05f);
+    for (int i = 0; i <= SlotTable::kPile; ++i)
+      if (table.slots[i] || carrying) {
+        V3 p = slotPos(i);
+        float top = p.y + .06f;
+        test(Hit::Slot, i, {p.x, (.07f + top) / 2, p.z}, {.28f, top - .07f, .37f}, 3, .05f);
+      }
     return best;
   }
 
@@ -1513,12 +1542,19 @@ class Cabin {
     mixIn(size_t(stocked));
     for (int p : page) mixIn(size_t(p));
     for (auto& s : table.slots) mixIn(s ? std::hash<std::string>{}(s->name) : 0);
-    mixIn(table.waiting.size()), mixIn(size_t(table.active + 1)), mixIn(tray.items().size());
-    for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(flown(i) < 1);
+    if (carrying && carried() < 0) carrying = 0;
+    mixIn(size_t(table.active + 1)), mixIn(tray.items().size()), mixIn(carrying);
+    for (int i = 0; i < SlotTable::kSlots; ++i)
+      if (auto& s = table.slots[i]) {
+        V3 p = slotPos(i);
+        if (s->rest && dot(p - *s->rest, p - *s->rest) > 1e-5f && flown(i) >= 1) s->flight = {*s->rest, now(), true};
+        s->rest = p;
+        mixIn(flown(i) < 1);
+      }
     mixIn(size_t(slid * 8));  // a sliding door takes its shadow along in a few steps
     size_t shape = key;
     mixIn(size_t(slid * 1000));
-    for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(size_t(flown(i) * 1000));
+    for (int i = 0; i < SlotTable::kSlots; ++i) if (table.slots[i]) mixIn(size_t(flown(i) * 1000));
     mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
     if (key == movingKey) return;
     live();
@@ -1536,11 +1572,13 @@ class Cabin {
       moving.box(c - V3{.022f, 0, 0}, {.036f, hh * 2 + .05f, hw * 2 + .09f}, tint(b) * .80f, kGlow, .012f);
       moving.box(c - V3{.034f, 0, 0}, {.03f, hh * 2 + .075f, hw * 2 + .115f}, kBlack, kSatin, .012f);
     }
-    for (int i = 0; i < SlotTable::kSlots; ++i) {
+    for (int i = 0; i <= SlotTable::kPile; ++i) {  // the places: green, bright for the app in use
       V3 p = slotPos(i);
-      bool act = table.active == i;
-      moving.box({p.x, .0885f, p.z}, {.262f, .006f, .362f}, act ? V3{.30f, 1, .55f} : V3{.10f, .42f, .24f}, kGlow, .002f);
+      bool act = i < SlotTable::kPile ? table.active == i : table.active >= i, aim = carrying && look.kind == Hit::Slot && look.i == i;
+      moving.box({p.x, .0885f, p.z}, {.262f, .006f, .362f}, aim ? V3{1, .72f, .25f} : act ? V3{.30f, 1, .55f} : V3{.10f, .42f, .24f}, kGlow, .002f);
       moving.box({p.x, .0895f, p.z}, {.246f, .007f, .346f}, {.17f, .12f, .09f}, kGloss, .002f);
+    }
+    for (int i = 0; i < SlotTable::kSlots; ++i) {
       if (!table.slots[i]) continue;
       Pose q = casePose(i);
       size_t first = moving.v.size();
@@ -1548,8 +1586,6 @@ class Cabin {
       auto turn = [&](V3 a) { return q.r * a.x + q.u * a.y + cross(q.r, q.u) * a.z; };
       for (size_t k = first; k < moving.v.size(); ++k) moving.v[k].p = q.c + turn(moving.v[k].p), moving.v[k].n = turn(moving.v[k].n);
     }
-    for (size_t i = 0; i < std::min<size_t>(table.waiting.size(), 8); ++i)  // the waiting pile
-      moving.at({.2f, .1f + float(i) * .023f, -.42f}, .12f * float(i % 3) - .1f), moving.box({}, {.31f, .02f, .2f}, hashColor(table.waiting[i].name) * .7f, kGloss, .004f);
     moving.at({});
     patioLeaf(moving, leafAt(smooth(0, 1, slid)));
     for (float z : {-.034f, .034f}) {  // handles
@@ -1570,15 +1606,21 @@ class Cabin {
   }
   V3 slotCase(int i) const {
     V3 p = slotPos(i);
-    return {p.x, .106f + (lifted.kind == Hit::Slot && lifted.i == i ? .045f * lift : 0), p.z};
+    if (carrying && table.slots[i]->id == carrying) p.y += .10f;
+    else if (lifted.kind == Hit::Slot && lifted.i == i) p.y += .045f * lift;
+    return p;
   }
-  float flown(int i) const { return std::clamp(float(now() - flight[i].start) / .95f, 0.f, 1.f); }
+  float flown(int i) const {
+    auto& f = table.slots[i]->flight;
+    return std::clamp(float(now() - f.start) / (f.flat ? .45f : .95f), 0.f, 1.f);
+  }
   struct Pose { V3 c, r, u; float w, h; };
   Pose casePose(int i) const {  // of a slot's case: upright at the shelf, flat on the table, an arc between
-    float t = flown(i), k = t * t * (3 - 2 * t);
-    Pose p{mix(flight[i].from, slotCase(i), k), {k, 0, k - 1}, {0, 1 - k, -k}, mix(.150f, .228f, k), mix(.212f, .312f, k)};
-    p.c.y += .9f * k * (1 - k);
-    p.r = t < 1 ? unit(p.r + V3{0, .35f * std::sin(k * 3.1416f), 0}) : p.r, p.u = unit(p.u - p.r * dot(p.u, p.r));
+    auto& f = table.slots[i]->flight;
+    float t = flown(i), g = t * t * (3 - 2 * t), k = f.flat ? 1 : g;
+    Pose p{mix(f.from, slotCase(i), g), {k, 0, k - 1}, {0, 1 - k, -k}, mix(.150f, .228f, k), mix(.212f, .312f, k)};
+    p.c.y += (f.flat ? .35f : .9f) * g * (1 - g);
+    p.r = t < 1 && !f.flat ? unit(p.r + V3{0, .35f * std::sin(k * 3.1416f), 0}) : p.r, p.u = unit(p.u - p.r * dot(p.u, p.r));
     return p;
   }
   static V3 tint(int b) {
@@ -1616,12 +1658,14 @@ class Cabin {
       }
     }
     for (int i = 0; i < SlotTable::kSlots; ++i) {
-      V3 p = slotPos(i);
       if (auto& s = table.slots[i]) {
+        if (i > SlotTable::kPile && flown(i) >= 1 && s->id != carrying) continue;  // covered by the one above
         Pose q = casePose(i);
-        scene.picture(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1), s->icon).id, q.c + cross(q.r, q.u) * .0115f, q.r * (q.w / 2 - .003f), q.u * (q.h / 2 - .003f), Scene::Lit, V3{1, 1, 1} * (s->window || flown(i) < 1 ? 1 : .35f));
-      } else {
-        auto t = r.text(std::to_string(i + 1), 64);
+        scene.picture(r.caseCover(s->name, hashColor(s->name), SlotTable::label(i), s->icon).id, q.c + cross(q.r, q.u) * .0115f, q.r * (q.w / 2 - .003f), q.u * (q.h / 2 - .003f), Scene::Lit, V3{1, 1, 1} * (s->window || flown(i) < 1 ? 1 : .35f));
+      }
+      if (i <= SlotTable::kPile && (!table.slots[i] || table.slots[i]->id == carrying || flown(i) < 1)) {
+        V3 p = slotPos(i);
+        auto t = r.text(SlotTable::label(i), 64);
         scene.picture(t.id, {p.x, .0938f, p.z}, {.085f * float(t.w) / float(t.h), 0, 0}, {0, 0, -.085f}, Scene::Glow, V3{1, 1, 1} * .8f);
       }
     }
@@ -1653,11 +1697,20 @@ class Cabin {
   std::string prompt() const {
     if (modes.mode() != Mode::Walk || panelOpen()) return "";
     if (!captured) return "Click to look around, or use the arrow keys";
+    if (int from = carried(); from >= 0) {
+      if (look.kind != Hit::Slot) return "Look at a place for " + table.slots[from]->name + "     [M]  Leave it";
+      if (look.i == from) return "[E]  Leave it here";
+      if (look.i == SlotTable::kPile) return "[E]  Put it on the pile";
+      return table.slots[look.i] ? "[E]  Swap with " + table.slots[look.i]->name : "[E]  Put it on " + SlotTable::label(look.i);
+    }
     switch (look.kind) {
       case Hit::Tv: return "[E]  Use TV     [F]  Fullscreen    Scroll: volume";
       case Hit::Case: return "[E]  Start " + apps[look.i].name;
       case Hit::Bay: return bays[look.i].size() > kPerPage ? "Scroll for more" : "";
-      case Hit::Slot: return "[E]  Show " + table.slots[look.i]->name + "     [X]  Close";
+      case Hit::Slot:
+        if (!table.slots[look.i]) return "";
+        if (look.i == SlotTable::kPile && table.piled() > 1) return "[E]  Choose from " + std::to_string(table.piled()) + " apps     [M]  Move " + table.slots[look.i]->name + "     [X]  Close it";
+        return "[E]  Show " + table.slots[look.i]->name + "     [M]  Move     [X]  Close";
       case Hit::Bazaar: return "[E]  Browse packages";
       case Hit::Sofa: return "[E]  Sit down";
       case Hit::Bench: return "[E]  Workbench";
@@ -1680,7 +1733,7 @@ class Cabin {
     }
     if (auto p = prompt(); !p.empty()) line(p, float(h) * .86f);
     if (modes.mode() == Mode::Focus && modes.blend() <= 1.f && !bazaar.isOpen())
-      line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+1-5]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+1-5]  switch" + std::string(side[0].win || side[1].win ? "     [Super+←→]  move" : "") + "     [Super]  search", float(h) - 46 * s);
+      line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+0-9]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+0-9]  switch" + std::string(side[0].win || side[1].win ? "     [Super+←→]  move" : "") + "     [Super]  search", float(h) - 46 * s);
     std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
     bazaar.draw(r, w, h);
     float y = 24 * s;
@@ -1705,7 +1758,6 @@ class Cabin {
     if (!gl) { SDL_Quit(); return; }
     modes.leave();
     for (int i = 0; i < SlotTable::kSlots; ++i) closeSlot(i);
-    table.waiting.clear();
     double end = now() + 2;  // give apps a moment to save and exit
     while (now() < end && table.find([](auto&) { return true; }) >= 0) {
       wl.dispatch();
@@ -1783,7 +1835,7 @@ class Cabin {
     SDL_Rect at{};
     SDL_GetDisplayBounds(SDL_GetDisplayForWindow(win), &at);
     std::ostringstream o;
-    o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " waiting=" << table.waiting.size()
+    o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " pile=" << table.piled()
       << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " left=" << table.on(-1) + 1 << " right=" << table.on(1) + 1 << " keys=" << table.at << " at=" << at.x << "," << at.y << " title=" << i.title;
     return o.str();
   }

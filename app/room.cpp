@@ -289,8 +289,8 @@ void lounge(Mesh& m) {
   for (int k = 0; k < 4; ++k) m.at({-.42f, -.196f + float(k) * .02f, -.1f}, .1f * float(k * k % 3) - .1f), b(0, 0, 0, .34f, .018f, .25f, mag[k], kCard, .002f);
   for (int k = 0; k < 2; ++k) m.at({.45f, -.185f + float(k) * .036f, -.08f}, .25f - float(k) * .2f), b(0, 0, 0, .28f, .032f, .21f, mag[3 - k], kCard, .003f);
   m.at({});
-  mug(m, -.70f, .088f, -.40f, {.93f, .92f, .89f});
-  m.at({.64f, .10f, -.41f}, .5f);  // remote
+  mug(m, -.835f, .088f, -.40f, {.93f, .92f, .89f});
+  m.at({.835f, .10f, -.36f}, .12f);  // remote
   b(0, 0, 0, .05f, .02f, .17f, kBlack, kSatin, .008f), b(0, .011f, -.06f, .012f, .004f, .012f, {.9f, .25f, .2f}, kGlow, 0);
   for (int k = 0; k < 6; ++k) b(k % 2 ? .01f : -.01f, .011f, -.03f + float(k / 2) * .025f, .012f, .003f, .012f, {.4f, .4f, .42f}, kPaint, 0);
   m.at({});
