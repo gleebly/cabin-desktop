@@ -34,10 +34,19 @@ type echo full > $out/typed-full
 press Return
 wait 300
 shot $out/full.png
+# A fullscreen app has the GPU to itself, and a room where nothing moves is drawn about 30 times a second
+wait 300
+pictures 0 100000
+wait 1000
+pictures 0 0
 press super+F
 until mode=focus
 press ctrl+Escape
 until mode=walk
+wait 2500
+pictures 0 100000
+wait 1000
+pictures 10 35
 # Five slots, then two waiting; the waiting ones must not have started
 run alacritty
 run alacritty

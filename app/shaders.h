@@ -64,6 +64,7 @@ vec3 lampAt(int i,vec3 p,vec3 n,out vec3 l,bool soft){
 inline const char* kMeshVS = R"(
 layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec3 c; layout(location=3) in vec3 m;
 out vec3 wp,col; centroid out vec3 wn; out vec2 uv; flat out int mat;
+invariant gl_Position;  // drawn twice, first for depth alone
 void main(){
   wp=p;wn=n;col=c;mat=int(m.x);uv=m.yz;
   if(p.y>.95&&abs(p.x-5.)<.34&&abs(p.z+2.65)<.24){  // the shopkeeper breathes, and looks at who is there
@@ -303,15 +304,15 @@ void main(){
   float ao=0.;
   if(z<30.){
     float R=.42,sc=min(R/(z*length(up.xyz))*.5,.22); vec2 asp=vec2(length(up.xyz)/length(right.xyz),1);
-    for(int i=0;i<14;i++){float k=(float(i)+r0)/14.,t=(float(i)+r0)*2.3999632; vec3 v=at(uv+vec2(cos(t),sin(t))*k*sc*asp)-p; float q=dot(v,v);
+    for(int i=0;i<8;i++){float k=(float(i)+r0)/8.,t=(float(i)+r0)*2.3999632; vec3 v=at(uv+vec2(cos(t),sin(t))*k*sc*asp)-p; float q=dot(v,v);
       ao+=max(dot(v,n)-.012*z*.4,0.)/(q+.02)*max(1.-q/(R*R),0.)*R;}
-    ao/=14.;
+    ao/=8.;
   }
   float beam=0.;
   if(sunCol.r+sunCol.b>0.){
     vec3 ray=p,e=eye.xyz; float len=min(length(ray),12.); ray=normalize(ray); int cnt=0;
-    for(int i=0;i<14;i++){vec3 q=e+ray*len*(float(i)+r0)/14.; if(!inside(q))continue; vec3 s=(sunM*vec4(q,1)).xyz*.5+.5; beam+=textureLod(sunMap,vec3(s.xy,s.z-.001),0.);}
-    beam*=len/14.;
+    for(int i=0;i<8;i++){vec3 q=e+ray*len*(float(i)+r0)/8.; if(!inside(q))continue; vec3 s=(sunM*vec4(q,1)).xyz*.5+.5; beam+=textureLod(sunMap,vec3(s.xy,s.z-.001),0.);}
+    beam*=len/8.;
   }
   o=vec4(1./(1.+ao*2.6),beam,z,1);
 })";

@@ -98,6 +98,7 @@ bool Scene::init(const Mesh& room, std::string* err) {
   const std::string common = kCommon, light = kLight, shade = kShade;
   auto full = [&](const char* fs) { return program({{GL_VERTEX_SHADER, common + kFullVS}, {GL_FRAGMENT_SHADER, common + fs}}, err); };
   if (!(mesh_ = program({{GL_VERTEX_SHADER, common + kMeshVS}, {GL_FRAGMENT_SHADER, common + light + shade + kMeshFS}}, err)) ||
+      !(hull_ = program({{GL_VERTEX_SHADER, common + kMeshVS}, {GL_FRAGMENT_SHADER, kDepthFS}}, err)) ||
       !(depth_ = program({{GL_VERTEX_SHADER, kDepthVS}, {GL_FRAGMENT_SHADER, kDepthFS}}, err)) ||
       !(sky_ = program({{GL_VERTEX_SHADER, common + kSkyVS}, {GL_FRAGMENT_SHADER, common + kSkyFS}}, err)) ||
       !(pic_ = program({{GL_VERTEX_SHADER, common + kPicVS}, {GL_FRAGMENT_SHADER, common + light + shade + kPicFS}}, err)) ||
@@ -275,7 +276,7 @@ void Scene::begin(const View& v) {
   // Eyes adjust on the way out; from inside, the garden is shown darker than it would be.
   float want = out ? mix(2.6f, .42f, f_.sky[0]) : mix(2.2f, 2.75f, f_.sky[0]), dim = out ? 1 : mix(1.25f, .36f, smooth(0, 1, f_.sky[0] + f_.sky[1] * .7f));
   float step = jump || !f_.sky[3] ? 1 : .05f;
-  if (v.first) f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
+  f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
   float sec = v.seconds, flicker = .86f + .07f * std::sin(sec * 9.1f + std::sin(sec * 3.7f) * 2) + .05f * std::sin(sec * 17.3f + 1) + .06f * std::sin(sec * 5.3f + std::sin(sec * 1.9f) * 3);
   set(f_.lampCol[kFireLamp], fire_ * flicker);
   glBindBufferBase(GL_UNIFORM_BUFFER, 0, frameUbo_);
@@ -287,12 +288,13 @@ void Scene::begin(const View& v) {
   glActiveTexture(GL_TEXTURE2), glBindTexture(GL_TEXTURE_2D, sunTex_);
   glActiveTexture(GL_TEXTURE3), glBindTexture(GL_TEXTURE_2D_ARRAY, lampTex_);
   glActiveTexture(GL_TEXTURE8), glBindTexture(GL_TEXTURE_2D, t.mir[0]);
-  if (!simple && v.first) {
+  if (!simple) {
     if (jump) giRound_ = 0, bounce(16);
     else if (dirty_) giRound_ = std::min(giRound_, 24);
     if (giRound_ < 72) bounce(1);
   }
   dirty_ = false;
+  settling_ = (!simple && giRound_ < 72) || std::fabs(want - f_.sky[3]) > .02f;
   for (GLuint k = 0; k < 3; ++k) glActiveTexture(GL_TEXTURE4 + k), glBindTexture(GL_TEXTURE_3D, gi_[giNow_][k]);
   glActiveTexture(GL_TEXTURE0);
 
@@ -300,9 +302,14 @@ void Scene::begin(const View& v) {
   glViewport(0, 0, v.w, v.h);
   glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LEQUAL);
   glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-  glUseProgram(mesh_);
-  for (auto* b : {&moving_, &room_})
-    if (b->n) glBindVertexArray(b->vao), glDrawElements(GL_TRIANGLES, b->n, GL_UNSIGNED_INT, nullptr);
+  // Depth first, then colour only where something is in front: the light is costly to work out.
+  for (GLuint prog : {hull_, mesh_}) {
+    bool color = prog == mesh_;
+    glUseProgram(prog), glColorMask(color, color, color, color), glDepthMask(!color);
+    for (auto* b : {&moving_, &room_})
+      if (b->n) glBindVertexArray(b->vao), glDrawElements(GL_TRIANGLES, b->n, GL_UNSIGNED_INT, nullptr);
+  }
+  glDepthMask(GL_TRUE);
   glBindVertexArray(empty_);
   glUseProgram(sky_), glDrawArrays(GL_TRIANGLES, 0, 3);
 }

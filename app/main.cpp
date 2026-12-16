@@ -116,14 +116,17 @@ class Cabin {
       reap();
       update(dt);
       benchBegin();
-      draw();
-      for (auto& p : shots)
-        if (!savePng(p, w, h)) fail("cannot write " + p);
-      SDL_GL_SetSwapInterval(1);  // the middle monitor sets the pace
-      SDL_GL_SwapWindow(win);
+      if (draw()) {
+        for (auto& p : shots)
+          if (!savePng(p, w, h)) fail("cannot write " + p);
+        SDL_GL_SetSwapInterval(1);  // the middle monitor sets the pace
+        SDL_GL_SwapWindow(win);
+      }
       drawSides();
       benchEnd();
       shots.clear();
+      // With nothing new to show, that pace has to be kept by the clock.
+      if (uint64_t spent = SDL_GetTicksNS() - now, tick = uint64_t(pace * 1e9); !swapped && spent < tick) SDL_DelayNS(tick - spent);
     }
     shutdown();
     if (after == Leave::Restart) power("reboot");
@@ -140,12 +143,22 @@ class Cabin {
     SDL_DisplayID display = 0;
     int w = 0, h = 0;
     bool room = false;  // what it showed last
+    WindowId app = 0;
   } side[2];
-  double wideAt = -99;  // when the picture for all monitors was drawn
   int over = 0;  // the screen with the pointer: -1, 0 or 1
   float fov = kFov;
   double placeAt = 0, focusLost = 0, nextRaise = 0;
-  bool roomReady = false;  // light and cases are up to date for this frame
+  // Drawing the room takes most of the GPU's time, so it is done at full rate only while the
+  // view moves. See draw().
+  double pace = 1 / 60., roomAt = -99, shownAt = -99;  // seconds per frame of the middle monitor; when the room and that monitor were last drawn
+  double liveUntil = 0, stirUntil = 0;  // until when every frame counts: for the room, and for what lies over it
+  bool swapped = false, roomNew = false;
+  int roomCount = 0;  // pictures of the room, for tests
+  Camera drawnFrom;
+  WindowId drawnApp = 0;
+  std::string drawnPrompt;
+  void live() { liveUntil = now() + .25; }  // a little longer than needed: reflections and edges come from the frame before
+  void stir() { stirUntil = now() + .1; }
   Compositor wl;
   Renderer r;
   ModeMachine modes;
@@ -217,6 +230,7 @@ class Cabin {
   void say(const std::string& s, double secs = 4, bool always = false) {
     std::erase_if(toasts, [&](auto& t) { return t.text == s; });
     toasts.push_back({s, now() + secs, always});
+    stir();
     if (toasts.size() > 4) toasts.pop_front();
     std::fprintf(stderr, "cabin: %s\n", s.c_str());
   }
@@ -277,6 +291,7 @@ class Cabin {
     }
     SDL_GL_MakeCurrent(win, gl);
     if (opened && !opt.sides) SDL_RaiseWindow(win);
+    if (auto* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win)); m && m->refresh_rate > 0) pace = 1 / std::clamp(double(m->refresh_rate), 30., 500.);
     over = 0, lastAt = {-1, -1};
     table.setSides({side[0].win != nullptr, side[1].win != nullptr});
     fov = side[0].win || side[1].win ? kFovSides : kFov;
@@ -359,9 +374,10 @@ class Cabin {
 
     if (session || privateBus) {  // nested without run.sh, the bus belongs to the host desktop
       std::string vars = " WAYLAND_DISPLAY=" + wl.socketName() + " DISPLAY=" + wl.x11Display() + " XAUTHORITY='" + wl.x11Auth() + "' XDG_CURRENT_DESKTOP=Cabin XDG_SESSION_TYPE=wayland";
-      // Portals and other services start only once they can find the TV.
+      // Portals and other services start only once they can find the TV. KWallet waits from
+      // the login on to hear where that is; until then no app can read its saved passwords.
       helper({"sh", "-c", privateBus ? "dbus-update-activation-environment" + vars
-                                     : "dbus-update-activation-environment --systemd" + vars + "; systemctl --user start cabin-session.target"});
+                                     : "dbus-update-activation-environment --systemd" + vars + "; [ -x /usr/lib/pam_kwallet_init ] && /usr/lib/pam_kwallet_init; systemctl --user start cabin-session.target"});
       tray.init();
       tray.onMenu = [this](const TrayItem& t, std::vector<TrayMenuEntry> es) {
         std::vector<Item> m;
@@ -593,6 +609,8 @@ class Cabin {
 
   // ---- input -------------------------------------------------------------------
   void event(const SDL_Event& e) {
+    if (e.type != SDL_EVENT_MOUSE_MOTION || panelOpen()) stir();
+    if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST) side[0].app = side[1].app = 0;  // may need drawing again
     switch (e.type) {
       case SDL_EVENT_QUIT: quit = true; break;
       case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -1331,17 +1349,45 @@ class Cabin {
   }
 
   // ---- drawing --------------------------------------------------------------------------
-  void draw() {
+  // What is new decides what gets drawn:
+  // - the room while the view or something in it moves, every frame; else 30 times a second,
+  //   for the fire and the garden, 20 at the TV, and not at all during a fullscreen app;
+  // - an app on the TV whenever it has a new picture, over the room as last drawn;
+  // - prompts and panels when they change.
+  // Returns whether the middle monitor has something new to show.
+  bool draw() {
+    double t = now();
     WindowId aw = shown();
-    Picture tv = tvPicture();
-    roomReady = false;
-    bool still = modes.settled() && modes.mode() != Mode::Walk;  // then the sides need fewer pictures than the middle
-    bool wide = !still && (roomOn(-1) || roomOn(1));
-    if (modes.blend() == 2.f) r.blitFit(tv.id, tv.w, tv.h, w, h);  // the room is not drawn at all
-    else drawRoom(wide, tv.id), showRoom(wide, 0);
-    hud();
-    if (aw) wl.frameDone(aw, ms());
+    bool inRoom = modes.blend() < 2.f, walk = modes.mode() == Mode::Walk, still = modes.settled() && !walk, every = !shots.empty() || bench.until > 0;
+    arrange();
+    Camera c = camera();
+    if (dot(c.pos - drawnFrom.pos, c.pos - drawnFrom.pos) > 1e-9f || c.yaw != drawnFrom.yaw || c.pitch != drawnFrom.pitch || !modes.settled() || scene.settling()) live();
+    if (aw != drawnApp || prompt() != drawnPrompt || (!toasts.empty() && std::any_of(toasts.begin(), toasts.end(), [&](auto& x) { return t >= x.until; }))) stir();
+    bool news = aw && wl.fresh(aw);
+    auto due = [&](double last, double rate) { return t - last > 1 / rate - pace / 2; };
+
+    bool wide = roomOn(-1) || roomOn(1);
+    Area a = wide ? together(false) : areaOf(0);
+    bool seen = walk && news && dot(c.forward(), kTv - c.pos) > 0;  // a film on the TV, watched from the sofa
+    roomNew = inRoom && (every || t < liveUntil || wide != drawnWide || a != drawnArea || due(roomAt, still ? 20 : seen ? 60 : 30));
+    swapped = every || roomNew || t < stirUntil || (news && !walk) || due(shownAt, panelOpen() ? 30 : 1);
+    if (roomNew) drawRoom(wide, a, c);
+    if (swapped) {
+      Picture tv = roomNew || !walk || !inRoom ? tvPicture() : Picture{};
+      if (!inRoom) r.blitFit(tv.id, tv.w, tv.h, w, h);  // the room is not drawn at all
+      else {
+        showRoom(0);
+        if (still) {  // straight ahead and nothing in front of it, so it goes on top, sharp and with the app's latest picture
+          float k = float(h) / (std::tan(fov / 2) * 2 * (tvDistance() - kTvOut)), tw = kTvW * k, th = kTvH * k;
+          r.overlay(w, h), glDisable(GL_BLEND), r.sprite(tv.id, (float(w) - tw) / 2, (float(h) - th) / 2, tw, th);
+        }
+      }
+      hud();
+      shownAt = t, drawnApp = aw, drawnPrompt = prompt();
+    }
+    if (aw && !wl.fresh(aw)) wl.frameDone(aw, ms());  // one picture at a time
     wl.flush();
+    return swapped;
   }
   struct Picture { GLuint id; int w, h; };
   Picture tvPicture() {
@@ -1352,7 +1398,7 @@ class Cabin {
   // The room is one picture from one camera, as large as all the monitors that show it
   // together, and each shows its part. Places are in pixels of the middle monitor, from
   // its upper left corner, as the monitors are arranged in the system's settings.
-  struct Area { int x, y, w, h; };
+  struct Area { int x, y, w, h; bool operator==(const Area&) const = default; };
   bool roomOn(int screen) const { return !screen || (windowOn(screen) && pixels(screen).first && !shownOn(screen)); }
   Area areaOf(int screen) const {
     if (!screen) return {0, 0, w, h};
@@ -1372,49 +1418,56 @@ class Cabin {
       }
     return a;
   }
-  void drawRoom(bool wide, GLuint tv) {
+  Camera camera() const {
     float t = std::min(1.f, modes.blend());
     t = t * t * (3 - 2 * t);
     Camera c;
     c.pos = mix(body.pos, kTv + V3{0, 0, tvDistance()}, t);
     c.yaw = std::remainder(body.yaw, 6.2831853f) * (1 - t);
     c.pitch = body.pitch * (1 - t);
-    if (!roomReady) arrange();
-    Area a = wide ? together(false) : areaOf(0);
+    return c;
+  }
+  static constexpr float kTvOut = .031f;  // the picture is that far in front of the middle of the TV
+  bool drawnWide = false;
+  Area drawnArea{};
+  void drawRoom(bool wide, Area a, const Camera& c) {
+    GLuint tv = tvPicture().id;
     float k = std::tan(fov / 2) * 2 / float(h), cx = float(w) / 2, cy = float(h) / 2;
     scene.begin({c, a.w, a.h, (float(a.x) - cx) * k, (float(a.x + a.w) - cx) * k, (cy - float(a.y + a.h)) * k, (cy - float(a.y)) * k,
-                 tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600)), wide, !roomReady});
-    roomReady = true;
-    scene.picture(tv, kTv + V3{0, 0, .031f}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0}, Scene::Screen);
+                 tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600)), wide});
+    scene.picture(tv, kTv + V3{0, 0, kTvOut}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0}, Scene::Screen);
     drawPictures();
     scene.end();
-    if (wide) wideAt = now(), drawnWide = a;
+    ++roomCount, roomAt = now(), drawnWide = wide, drawnArea = a, drawnFrom = c;
   }
-  Area drawnWide{};
-  void showRoom(bool wide, int screen) {
-    Area a = areaOf(screen), in = wide ? drawnWide : areaOf(0), all = together(true);
+  void showRoom(int screen) {
+    Area a = areaOf(screen), in = drawnArea, all = together(true);
     auto [pw, ph] = pixels(screen);
     float whole[4] = {float(a.x - all.x) / float(all.w), float(all.y + all.h - a.y - a.h) / float(all.h), float(a.w) / float(all.w), float(a.h) / float(all.h)};
-    scene.show(wide, a.x - in.x, in.y + in.h - a.y - a.h, a.w, a.h, pw, ph, whole);
+    scene.show(drawnWide, a.x - in.x, in.y + in.h - a.y - a.h, a.w, a.h, pw, ph, whole);
   }
 
-  // After the middle one is on its way. While you sit still at the TV the room to the
-  // sides needs few pictures, and during a fullscreen app next to none.
+  // After the middle one is on its way. During a fullscreen app the room to the sides
+  // stands still, so games keep the GPU.
   void drawSides() {
     if (!side[0].win && !side[1].win) return;
-    bool still = modes.settled() && modes.mode() != Mode::Walk, fresh = !still, want = !shots.empty();
-    for (int k : {-1, 1}) want |= roomOn(k) && !side[k > 0].room;
-    if (still && (roomOn(-1) || roomOn(1)) && (want || now() - wideAt > (modes.mode() == Mode::Focus ? .05 : 30))) drawRoom(true, tvPicture().id), fresh = true;
+    if (modes.blend() == 2.f && (roomOn(-1) || roomOn(1))) {
+      bool want = !shots.empty() || now() - roomAt > 30;
+      for (int k : {-1, 1}) want |= roomOn(k) && !side[k > 0].room;
+      if (want) drawRoom(true, together(false), camera()), roomNew = true;
+    }
     for (int k : {-1, 1}) {
       Side& s = side[k > 0];
       if (!s.win || !s.w) continue;
       WindowId id = shownOn(k);
-      GLuint app = id ? wl.texture(id) : 0;
-      if (!app && (id || !fresh)) continue;  // an app that has yet to draw, or nothing new
+      bool news = id && (wl.fresh(id) || s.app != id || !shots.empty());
+      GLuint app = news ? wl.texture(id) : 0;
+      if (id && !news) wl.frameDone(id, ms());
+      if (!app && (id || !roomNew)) continue;  // an app that has yet to draw, or nothing new
       SDL_GL_MakeCurrent(s.win, gl);
       if (app) r.blitFit(app, opt.tvW, opt.tvH, s.w, s.h), wl.frameDone(id, ms());
-      else showRoom(true, k);
-      s.room = !app;
+      else showRoom(k);
+      s.room = !app, s.app = app ? id : 0;
       for (auto& p : shots) savePng(p.substr(0, p.rfind('.')) + (k < 0 ? "-left.png" : "-right.png"), s.w, s.h);
       SDL_GL_SetSwapInterval(0);
       SDL_GL_SwapWindow(s.win);
@@ -1446,6 +1499,7 @@ class Cabin {
     for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(size_t(flown(i) * 1000));
     mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
     if (key == movingKey) return;
+    live();
     static size_t shapeWas = 0;
     movingKey = key;
     moving.clear(), moving.block = false;
@@ -1704,6 +1758,7 @@ class Cabin {
   }
   void runScript() {
     while (!script.empty() && now() >= resumeAt && !quit) {
+      stir();
       std::istringstream in(script.front());
       std::string cmd, rest;
       in >> cmd;
@@ -1759,6 +1814,11 @@ class Cabin {
         arg >> x >> y;
         if (panelOpen()) hover(x * float(w), y * float(h));
         else pointer(x * float(w), y * float(h));
+      } else if (cmd == "pictures") {  // passes when the room was drawn that often since the last time this was asked
+        int lo, hi;
+        arg >> lo >> hi;
+        if (roomCount < lo || roomCount > hi) fail("drew the room " + std::to_string(roomCount) + " times, not " + rest);
+        roomCount = 0;
       } else if (cmd == "monitor") {  // the pointer goes to -1, 0 or 1
         over = std::stoi(rest);
       } else if (cmd == "rel") {

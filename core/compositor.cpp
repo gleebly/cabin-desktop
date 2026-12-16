@@ -2090,6 +2090,11 @@ unsigned Compositor::texture(WindowId id) {
   return t.tex;
 }
 
+bool Compositor::fresh(WindowId id) const {
+  auto it = p->targets.find(id);
+  return it != p->targets.end() && (it->second.dirty || !it->second.tex) && p->byId(id);
+}
+
 void Compositor::frameDone(WindowId id, uint32_t ms) {
   auto list = p->layout(id);
   if (p->cursorSurface && id == p->ptrWin) list.push_back({p->cursorSurface, 0, 0});  // animated cursors

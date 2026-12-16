@@ -76,7 +76,9 @@ cloth and grass are computed in the shader, so there are no textures to install.
 - **The app picture skips all of that**: its pixels are marked, and the last pass
   shows them unchanged, so text on the TV stays exact. Fullscreen draws no room.
 
-On a Radeon RX 7800 XT a frame takes 2.5 ms at 1080p and 5.6 ms at 4K, all included.
+- **Depth comes first**, in a pass of its own, so light is worked out only for what is
+  in front. That halves the time for the room.
+
 Software rendering uses a simple mode without bounced light, reflections, corner
 shadows and edge smoothing.
 
@@ -207,25 +209,41 @@ share one GL context and one scene.
   screen and which screen has the keyboard. A side with no app shows the room.
 - **Pointer and keyboard are separate**: hovering and scrolling work in any app on
   display, typing goes to the one clicked last. Pointer lock needs both.
-- **Pace**: the middle monitor sets it. Walking draws the sides every frame. At the TV a
-  room view to the side is drawn 20 times a second, and during a fullscreen app it stands
-  still, so games keep the GPU.
+- **Pace**: the middle monitor sets it, see below.
 - KWin gives each window its monitor. Which one is primary is asked over a short
   connection of its own (`monitors.cpp`), because SDL does not know.
 
-Three 1080p views of the room take 3.4 ms of GPU time per frame on an RX 7800 XT.
+## When things are drawn
+
+The room takes most of the GPU's time, so `Cabin::draw` asks each frame what is new:
+
+| | Room | App on the TV |
+|---|---|---|
+| Walking, looking around, anything moving | every frame | with the room |
+| Standing still | 30 times a second, for the fire and the garden; 60 while an app in view draws | with the room |
+| At the TV | 20 times a second | on top of the room as last drawn, whenever it has a new picture |
+| Fullscreen | not at all | whenever it has a new picture |
+
+An app on a side monitor is also drawn only when it changed. A frame with nothing new is
+skipped, and the clock keeps the pace instead of the monitor. If something new moves in
+the room, make it call `live()`, or it will move at 30 pictures a second; for prompts and
+panels that is `stir()`. The script command `pictures MIN MAX` tests this.
 
 ## Performance
 
-Cabin's own work per frame, with a 100 Hz Vulkan app on the TV (RX 7800 XT, in a VM):
+Share of an RX 7800 XT that Cabin uses with three 1080p monitors at 60 Hz, at the modest
+clock speed the card picks for this, before and after the rules above:
 
-| TV resolution | Walking | Using the TV | Fullscreen |
-|---|---|---|---|
-| 1920x1080 | 0.20 ms GPU | 0.28 ms GPU | 0.07 ms GPU |
-| 3840x2160 | 0.41 ms GPU | 0.53 ms GPU | 0.24 ms GPU |
+| | Before | After |
+|---|---|---|
+| Standing still | 39 % | 14 % |
+| Looking around | 36 % | 25 % |
+| At the TV, with an app that draws all the time | 23 % | 9 % |
+| Fullscreen | 1 % | 1 % |
 
-CPU time is about 0.02 ms, and the app kept its full 100 frames per second. The
-window was 1920x984 in both cases. Input latency has not been measured.
+Before, the share also doubled at 120 Hz. Now only moving depends on the refresh rate.
+One picture for all three monitors takes 2.8 ms at full clock speed (4.5 before). Input latency has
+not been measured.
 
 ## Coffee table (`app/slots.h`)
 

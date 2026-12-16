@@ -55,6 +55,7 @@ class Compositor {
   // Composites the window, its subsurfaces, dialogs and popups if anything
   // changed. Returns an RGBA8 texture whose first row is the window's top.
   unsigned texture(WindowId);
+  bool fresh(WindowId) const;  // it changed since texture() was last called
   void frameDone(WindowId, uint32_t ms);  // lets the client draw its next frame
   bool info(WindowId, WindowInfo*) const;
   void close(WindowId);

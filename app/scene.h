@@ -26,7 +26,6 @@ class Scene {
     float hour;     // 0 to 24, decides sun and sky
     float seconds;  // for clouds and leaves
     bool wide = false;  // the picture for all monitors, kept apart from the one for the middle monitor only
-    bool first = true;  // the first view of this frame also brings light and shadows up to date
   };
   void begin(const View& v);
   enum Look { Lit, Glow, Screen };
@@ -37,6 +36,8 @@ class Scene {
   // are from the picture's lower left corner; whole is where this window sits among all
   // monitors (x, y, width, height from 0 to 1), for the darkening towards the outer corners.
   void show(bool wide, int x, int y, int partW, int partH, int w, int h, const float whole[4]);
+
+  bool settling() const { return settling_; }  // the light is still finding its level, and wants more pictures
 
   static V3 sunDirection(float hour);
 
@@ -50,11 +51,11 @@ class Scene {
   void pass(GLuint prog, GLuint fbo, int w, int h);
 
   Buffer room_, moving_;
-  GLuint mesh_ = 0, depth_ = 0, sky_ = 0, pic_ = 0, bounce_ = 0, ao_ = 0, blur_ = 0, down_ = 0, up_ = 0, post_ = 0;
+  GLuint mesh_ = 0, hull_ = 0, depth_ = 0, sky_ = 0, pic_ = 0, bounce_ = 0, ao_ = 0, blur_ = 0, down_ = 0, up_ = 0, post_ = 0;
   GLuint empty_ = 0, frameUbo_ = 0, boxUbo_ = 0;
   GLuint sunTex_ = 0, lampTex_ = 0, shadowFbo_ = 0, gi_[2][3] = {};
   int giNow_ = 0, giRound_ = 0, boxes_ = 0;
-  bool dirty_ = true;
+  bool dirty_ = true, settling_ = true;
   float litHour_ = -99;
   static constexpr int kGlowLevels = 6;
   struct Target {  // what a picture is drawn into
