@@ -1,5 +1,5 @@
 // A stand-in game for the end-to-end tests: logs the input it receives.
-// usage: testclient LOG [lock] [fullscreen WxH] [copy TEXT | paste]
+// usage: testclient LOG [lock] [fullscreen WxH] [copy TEXT | paste] [stubborn]
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,10 +14,11 @@ int main(int argc, char** argv) {
   SDL_StartTextInput(w);
   fprintf(f, "driver %s\n", SDL_GetCurrentVideoDriver());
   const char *copy = NULL;
-  int paste = 0, frames = 0;
+  int paste = 0, stubborn = 0, frames = 0;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "lock")) SDL_SetWindowRelativeMouseMode(w, true);
     else if (!strcmp(argv[i], "paste")) paste = 1;
+    else if (!strcmp(argv[i], "stubborn")) stubborn = 1;  // like an app asking about unsaved work
     else if (!strcmp(argv[i], "copy") && i + 1 < argc) copy = argv[++i];
     else if (!strcmp(argv[i], "fullscreen") && i + 1 < argc) {
       int mw = 0, mh = 0;
@@ -29,7 +30,7 @@ int main(int argc, char** argv) {
   }
   for (SDL_Event e;;) {
     while (SDL_PollEvent(&e)) {
-      if (e.type == SDL_EVENT_QUIT) { fprintf(f, "quit\n"); return 0; }
+      if (e.type == SDL_EVENT_QUIT && !stubborn) { fprintf(f, "quit\n"); return 0; }
       if (e.type == SDL_EVENT_TEXT_INPUT) fprintf(f, "text %s\n", e.text.text);
       if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) fprintf(f, "focus 1\n");
       if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) fprintf(f, "focus 0\n");

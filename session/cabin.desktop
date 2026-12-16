@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Cabin
+Comment=A desktop you walk around in
+Exec=/usr/local/bin/cabin-session
+TryExec=/usr/local/bin/cabin-session
+Type=Application
+DesktopNames=Cabin

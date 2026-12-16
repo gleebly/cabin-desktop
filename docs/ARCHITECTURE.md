@@ -1,5 +1,29 @@
 # Architecture
 
+## The session
+
+```
+login screen -> cabin-session -> kwin_wayland        screens, input devices, hotplug, lock screen
+                                    |  no Plasma, no global shortcuts, no effects
+                                    v
+                                  Cabin (fullscreen)  the desktop itself
+                                    |-- its own Wayland server ---> Wayland apps
+                                    |-- Xwayland + window manager -> X11 apps and games
+                                    |-- notifications, password prompts, power, volume
+                                    +-- sets up the user's D-Bus and systemd environment
+```
+
+KWin is used purely as a display driver. Writing that layer ourselves (Approach B)
+would mean redoing modesetting, hotplug, seats and a lock screen that must never
+fail, for no visible gain. It costs one extra composition step.
+
+- If Cabin crashes it is restarted, up to three times. Apps open at the time are lost.
+- KWin runs with a copy of your screen, keyboard and mouse settings. Change them in
+  System Settings from a Plasma session; they apply at the next login.
+- Password prompts (polkit) are shown on the TV above everything, with no slot needed.
+- Leaving asks every app to close first. If one stays open, for example to ask about
+  unsaved work, leaving is cancelled and the door then offers to leave anyway.
+
 ## Decision
 
 **Approach A, with the compositor inside the 3D process.** Cabin is one program:
@@ -31,9 +55,8 @@ GLES 3. The trade-offs for the next stage:
   renders with Vulkan, so the flattened window texture must be exported as a
   DMA-BUF and imported through `RenderingDevice`, with explicit sync. Prove that
   in isolation before moving art across.
-- *Smithay* or *wlroots* should replace the hand-written protocol code once we
-  need Xwayland, pointer locking, drag and drop, or bare metal. The interface in
-  `core/compositor.h` is small so that this swap stays contained.
+- *Smithay* or *wlroots* could replace the hand-written protocol code if it becomes
+  a burden. The interface in `core/compositor.h` is small so that stays possible.
 
 ## Data flow
 
@@ -127,6 +150,29 @@ the topmost surface there, honouring input regions, and sends surface-local
 coordinates. While a button is held, the pressed surface keeps the pointer.
 Outside the screen the pointer leaves the app.
 
+## X11 and games (`core/xwm.cpp`)
+
+- Xwayland starts with the first X11 app and is guarded by an access cookie. If it
+  crashes, only X11 apps are lost and the next one gets a fresh server.
+- Cabin is the X11 window manager: normal windows fill the TV, dialogs and
+  fixed-size windows are centred, menus appear where the app puts them.
+- A game that switches resolution is upscaled to the TV, and clicks stay aligned.
+- Mouse look works through pointer lock and raw motion. Both end the moment you press
+  `Ctrl+Esc`, whatever the game does.
+- Copy and paste works between X11 and Wayland apps, for the focused app only.
+
+## Performance
+
+Cabin's own work per frame, with a 100 Hz Vulkan app on the TV (RX 7800 XT, in a VM):
+
+| TV resolution | Walking | Using the TV | Fullscreen |
+|---|---|---|---|
+| 1920x1080 | 0.20 ms GPU | 0.28 ms GPU | 0.07 ms GPU |
+| 3840x2160 | 0.41 ms GPU | 0.53 ms GPU | 0.24 ms GPU |
+
+CPU time is about 0.02 ms, and the app kept its full 100 frames per second. The
+window was 1920x984 in both cases. Input latency has not been measured.
+
 ## Coffee table (`app/slots.h`)
 
 - A window belongs to the slot whose process is its ancestor. Otherwise (second
@@ -134,6 +180,7 @@ Outside the screen the pointer leaves the app.
 - Dialogs with a parent are drawn over it and use no slot.
 - When all five are taken, new launches wait in order and **are not started**
   until a slot frees. A running app's extra window also waits, already running.
+- When an app replaces its window, as games do at start-up, it keeps its slot.
 - An app that exits without ever showing a window gives its slot back after 3 s.
 - Hidden apps get one frame callback per second: they keep running without
   rendering at full speed.

@@ -17,6 +17,7 @@ struct AppCase {
   pid_t pid = 0;      // 0: not started
   uint32_t window = 0;  // 0: no window yet
   double exitedAt = -1;
+  double goneAt = -1;  // when its window vanished; a replacement may follow
 };
 
 class SlotTable {

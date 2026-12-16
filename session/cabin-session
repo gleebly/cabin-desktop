@@ -1,0 +1,57 @@
+#!/bin/sh
+# Login session for Cabin. KWin drives the screens, input devices and lock screen
+# (no Plasma involved), and Cabin is the only program it shows.
+# The log is ~/.local/state/cabin/session.log.
+set -u
+lib=${CABIN_LIB:-/usr/local/lib/cabin}
+
+if [ -z "${CABIN_INNER:-}" ]; then
+  state=${XDG_STATE_HOME:-$HOME/.local/state}/cabin
+  mkdir -p "$state"
+  [ -f "$state/session.log" ] && mv -f "$state/session.log" "$state/session.log.old"
+  exec >"$state/session.log" 2>&1
+
+  # KWin gets its own settings: your screens, keyboard and mouse as set up in
+  # Plasma, but no hot corners or effects over the room.
+  from=${XDG_CONFIG_HOME:-$HOME/.config}
+  conf=$XDG_RUNTIME_DIR/cabin-kwin
+  mkdir -p "$conf"
+  for f in kxkbrc kcminputrc kwinoutputconfig.json kscreenlockerrc kdeglobals; do
+    [ -f "$from/$f" ] && cp "$from/$f" "$conf/"
+  done
+  cat >"$conf/kwinrc" <<K
+[Effect-overview]
+BorderActivate=9
+[Plugins]
+screenedgeEnabled=false
+[Windows]
+Placement=Maximizing
+K
+  [ -n "${XDG_CONFIG_HOME:-}" ] && export CABIN_CONFIG_HOME="$XDG_CONFIG_HOME"
+  export CABIN_INNER=1 XDG_CONFIG_HOME="$conf" XDG_CURRENT_DESKTOP=Cabin XDG_SESSION_TYPE=wayland
+  unset DISPLAY WAYLAND_DISPLAY
+  # shellcheck disable=SC2086
+  exec kwin_wayland --no-global-shortcuts --no-kactivities ${CABIN_KWIN_ARGS:-} --exit-with-session "$0"
+fi
+
+# From here on we run inside KWin.
+unset CABIN_INNER XDG_CONFIG_HOME
+[ -n "${CABIN_CONFIG_HOME:-}" ] && export XDG_CONFIG_HOME="$CABIN_CONFIG_HOME"
+user() { [ -n "${CABIN_PRIVATE_BUS:-}" ] || systemctl --user "$@"; }  # tests must not touch the real session
+user stop xdg-desktop-portal.service xdg-desktop-portal-gtk.service xdg-desktop-portal-kde.service 2>/dev/null
+
+# Bring the room back after a crash, but not forever.
+crashes=0
+while :; do
+  began=$(date +%s)
+  # shellcheck disable=SC2086
+  CABIN_SESSION=1 "$lib/bin/cabin" --fullscreen ${CABIN_ARGS:-} && break
+  code=$?
+  echo "cabin-session: Cabin exited with $code"
+  [ $(($(date +%s) - began)) -gt 60 ] && crashes=0
+  crashes=$((crashes + 1))
+  [ $crashes -ge 3 ] && break
+done
+
+user stop cabin-session.target
+user unset-environment WAYLAND_DISPLAY DISPLAY XAUTHORITY XDG_CURRENT_DESKTOP

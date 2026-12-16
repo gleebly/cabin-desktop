@@ -21,18 +21,22 @@ until locked=0
 wait 300
 run $w $out/game-wl lock
 until windows=2
+until slots=2
 press E
 until locked=1
 rel 3 4
 wait 300
 close
 until windows=1
+until slots=1
 close
 until windows=0
+until slots=0
 until mode=walk
 # A game that switches to 1280x720 still fills the TV, and clicks still line up
 run $x $out/res fullscreen 1280x720
 until windows=1
+until slots=1
 press E
 wait 1500
 mouse 0.5 0.5
@@ -46,15 +50,18 @@ press super+F
 wait 600
 close
 until windows=0
+until slots=0
 # Clipboard: X11 to Wayland
 run $x $out/copy-x11 copy from-x11
 until windows=1
+until slots=1
 press E
 wait 1200
 type c
 wait 500
 run $w $out/paste-wl paste copy from-wayland
 until windows=2
+until slots=2
 wait 1000
 type v
 wait 800
@@ -69,9 +76,11 @@ wait 800
 # Killing Xwayland takes down X11 apps only, and the next one gets a new server
 sh pkill -9 -P \$PPID Xwayland
 until windows=1
+until slots=1
 until active=2
 run $x $out/after
 until windows=2
+until slots=2
 until x11=1
 quit
 S

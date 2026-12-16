@@ -1,4 +1,4 @@
-// Cabin: a 3D room as a desktop. Ties together SDL (window and input), the
+// Cabin: a desktop you walk around in. Ties together SDL (window and input), the
 // renderer, the mode state machine, the coffee table and the nested compositor.
 #include <SDL3/SDL.h>
 #include <pango/pangocairo.h>
@@ -20,6 +20,7 @@
 #include "hostkeys.h"
 #include "icons.h"
 #include "modes.h"
+#include "notify.h"
 #include "render.h"
 #include "slots.h"
 
@@ -65,7 +66,8 @@ float floorAt(float x, float z) {
   return in < 0 ? 0 : in < .35f ? -.18f : -.36f;
 }
 
-enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench };
+enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door };
+enum class Leave { None, Logout, Restart, Shutdown };
 struct Target { Hit kind = Hit::None; int i = 0; };
 
 struct Metrics {
@@ -103,7 +105,7 @@ struct Metrics {
 class Cabin {
  public:
   struct Options {
-    int tvW = 1920, tvH = 1080, w = 1600, h = 900;
+    int tvW = 0, tvH = 0, w = 1600, h = 900;  // tv 0x0: match the monitor
     bool fullscreen = false, bareF = false;
     std::string script;
   } opt;
@@ -131,6 +133,8 @@ class Cabin {
       SDL_GL_SwapWindow(win);
     }
     shutdown();
+    if (after == Leave::Restart) power("reboot");
+    if (after == Leave::Shutdown) power("poweroff");
     return exitCode;
   }
 
@@ -152,8 +156,23 @@ class Cabin {
   int page[kShelves] = {};
   Metrics metrics;
   Renderer::Tex panel, idle;
-  double nextSample = 0, toastUntil = 0;
-  std::string toast, root;
+  double nextSample = 0;
+  std::string root;
+  struct Toast { std::string text; double until; bool always; };  // always: also over a fullscreen app
+  std::deque<Toast> toasts;
+
+  // As the login session we own power, volume and system services. A private bus
+  // means a test or a nested run, which must never act on the real machine.
+  const bool session = getenv("CABIN_SESSION"), privateBus = getenv("CABIN_PRIVATE_BUS");
+  Notifier notifier;
+  std::vector<pid_t> helpers;       // password prompt agent
+  std::vector<WindowId> sysWins;    // its windows, shown on the TV above any app
+  struct Item { std::string label; std::function<void()> act; };
+  struct { std::string title; std::vector<Item> items; int sel = 0; } menu;
+  Leave leaving = Leave::None, refused = Leave::None, after = Leave::None;
+  double leaveBy = 0;
+  Renderer::Tex clock;
+  std::string clockText;
   int w = 0, h = 0;
   Camera body{{-3.9f, 1.65f, 3.5f}, .48f, -.05f};
   bool held[SDL_SCANCODE_COUNT] = {};
@@ -164,11 +183,14 @@ class Cabin {
 
   static double now() { return double(SDL_GetTicksNS()) / 1e9; }
   static uint32_t ms() { return uint32_t(SDL_GetTicks()); }
-  void say(const std::string& s) {
-    toast = s;
-    toastUntil = now() + 4;
+  void say(const std::string& s, double secs = 4, bool always = false) {
+    std::erase_if(toasts, [&](auto& t) { return t.text == s; });
+    toasts.push_back({s, now() + secs, always});
+    if (toasts.size() > 4) toasts.pop_front();
     std::fprintf(stderr, "cabin: %s\n", s.c_str());
   }
+  // What the TV shows and where input goes.
+  WindowId shown() const { return sysWins.empty() ? table.activeWindow() : sysWins.back(); }
   void fail(const std::string& s) {
     std::fprintf(stderr, "cabin: FAILED: %s\n", s.c_str());
     exitCode = 1;
@@ -195,6 +217,8 @@ class Cabin {
     std::error_code ec;
     root = std::filesystem::canonical("/proc/self/exe", ec).parent_path().parent_path();
     std::string err;
+    if (!opt.tvW) SDL_GetWindowSizeInPixels(win, &opt.tvW, &opt.tvH);
+    if (session && opt.fullscreen) SDL_SyncWindow(win), SDL_GetWindowSizeInPixels(win, &opt.tvW, &opt.tvH);
     int refresh = 60000;
     if (auto* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win)); m && m->refresh_rate > 0) refresh = int(m->refresh_rate * 1000);
     CompositorEvents ev;
@@ -205,11 +229,15 @@ class Cabin {
     std::fprintf(stderr, "cabin: WAYLAND_DISPLAY=%s DISPLAY=%s, dmabuf %s, keyboard layout %s\n", wl.socketName().c_str(), wl.x11Display().c_str(),
                  wl.dmabufSupported() ? "on" : "off (software copies)", hostKeys.keymap.empty() ? "from XKB_DEFAULT_*" : "from the host");
 
-    if (getenv("CABIN_PRIVATE_BUS")) {  // set by run.sh; on the host's bus this would hijack host services
-      AppCase c;
-      c.name = "dbus-update-activation-environment";
-      c.argv = {c.name, "WAYLAND_DISPLAY=" + wl.socketName(), "DISPLAY=" + wl.x11Display(), "XAUTHORITY=" + wl.x11Auth(), "XDG_CURRENT_DESKTOP=Cabin", "XDG_SESSION_TYPE=wayland"};
-      spawn(c);
+    if (session || privateBus) {  // nested without run.sh, the bus belongs to the host desktop
+      std::string vars = " WAYLAND_DISPLAY=" + wl.socketName() + " DISPLAY=" + wl.x11Display() + " XAUTHORITY='" + wl.x11Auth() + "' XDG_CURRENT_DESKTOP=Cabin XDG_SESSION_TYPE=wayland";
+      // Portals and other services start only once they can find the TV.
+      helper({"sh", "-c", privateBus ? "dbus-update-activation-environment" + vars
+                                     : "dbus-update-activation-environment --systemd" + vars + "; systemctl --user start cabin-session.target"});
+      if (!notifier.init([this](const std::string& t, double s) { say(t, s, true); })) say("Another program is handling notifications");
+      const char* custom = getenv("CABIN_AUTH_AGENT");
+      for (const char* a : {custom ? custom : "", "/usr/lib/polkit-kde-authentication-agent-1", "/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1", "/usr/bin/lxqt-policykit-agent"})
+        if (*a && session && (a == custom || !privateBus) && !access(a, X_OK)) { helpers.push_back(helper({a})); break; }
     }
     apps = scanDesktopApps();
     for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i)), iconOf.push_back(icons.find(apps[i].icon));
@@ -283,6 +311,13 @@ class Cabin {
     return pid;
   }
 
+  pid_t helper(std::vector<std::string> argv) {  // background program without a slot
+    AppCase c;
+    c.name = argv[0];
+    c.argv = std::move(argv);
+    return spawn(c);
+  }
+
   void startSlot(int i) {
     while (table.slots[i] && !table.slots[i]->pid && !table.slots[i]->argv.empty()) {
       pid_t pid = spawn(*table.slots[i]);
@@ -292,7 +327,7 @@ class Cabin {
   }
   void freeSlot(int i) {
     if (table.remove(i)) startSlot(i);
-    if (table.active < 0) modes.leave();  // a promoted app may still be loading; wait for it
+    if (table.active < 0 && sysWins.empty()) modes.leave();  // a promoted app may still be loading; wait for it
   }
 
   void launch(std::string name, std::vector<std::string> argv, std::string dir = "", std::string icon = "") {
@@ -343,8 +378,14 @@ class Cabin {
   }
 
   void onMapped(WindowId id, pid_t pid) {
+    for (pid_t p : helpers)
+      if (p > 0 && descends(pid, p)) {  // a password prompt cannot wait for a free slot
+        sysWins.push_back(id);
+        if (modes.mode() == Mode::Walk) say("The TV is asking for your password", 8);
+        return;
+      }
     int i = table.find([&](const AppCase& c) { return !c.window && c.pid > 0 && descends(pid, c.pid); });
-    if (i >= 0) { table.slots[i]->window = id; return; }
+    if (i >= 0) { table.slots[i]->window = id; table.slots[i]->goneAt = -1; return; }
     WindowInfo info;
     wl.info(id, &info);
     AppCase c;  // a second window, or an app that detached from its launcher
@@ -357,18 +398,36 @@ class Cabin {
     if (c.icon.empty()) c.icon = icons.find(cls);
     std::transform(cls.begin(), cls.end(), cls.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
     if (c.icon.empty()) c.icon = icons.find(cls);
-    if (table.place(c) < 0) say(c.name + " is waiting for a free slot");
+    table.place(c);  // if the table is full it joins the waiting pile, where it can be seen
   }
   void onUnmapped(WindowId id) {
+    if (std::erase(sysWins, id)) {
+      if (!shown() && table.active < 0) modes.leave();
+      return;
+    }
     std::erase_if(table.waiting, [&](const AppCase& c) { return c.window == id; });
     int i = table.find([&](const AppCase& c) { return c.window == id; });
-    if (i >= 0) freeSlot(i);
+    if (i < 0) return;
+    auto& s = *table.slots[i];
+    s.window = 0;
+    s.goneAt = now();
+    // Games often open their real window before closing the first one.
+    auto next = std::find_if(table.waiting.begin(), table.waiting.end(), [&](const AppCase& c) { return c.window && c.pid == s.pid; });
+    if (next == table.waiting.end()) return;
+    s.window = next->window;
+    s.goneAt = -1;
+    table.waiting.erase(next);
   }
   void reap() {
     for (pid_t p; (p = waitpid(-1, nullptr, WNOHANG)) > 0;)
       for (auto& s : table.slots) if (s && s->pid == p) s->exitedAt = now();
     for (int i = 0; i < SlotTable::kSlots; ++i) {
       auto& s = table.slots[i];
+      // Its last window closed: free the slot unless another one opens right away.
+      if (s && !s->window && s->goneAt >= 0 && (s->exitedAt >= 0 || now() - s->goneAt > .7 || (s->pid > 0 && kill(s->pid, 0)))) {
+        freeSlot(i);
+        continue;
+      }
       if (s && !s->window && s->exitedAt >= 0 && now() - s->exitedAt > 3) {  // grace for forking launchers
         say(s->name + " exited without opening a window");
         freeSlot(i);
@@ -416,6 +475,8 @@ class Cabin {
       if (ev) wl.key(ev, false, ms());  // ignored unless the client saw the press
       return;
     }
+    if (systemKey(sc)) return;
+    if (!menu.items.empty() && modes.mode() == Mode::Walk) { menuKey(sc); return; }
     KeyPress k;
     k.ctrl = held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL];
     k.super = held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI];
@@ -439,11 +500,113 @@ class Cabin {
         break;
     }
     if (before == Mode::Walk && modes.mode() != Mode::Walk) {
-      toastUntil = 0;  // keep the app's picture clear
+      std::erase_if(toasts, [](auto& t) { return !t.always; });  // keep the app's picture clear
       SDL_WarpMouseInWindow(win, float(w) / 2 / SDL_GetWindowPixelDensity(win), float(h) / 2 / SDL_GetWindowPixelDensity(win));
       mx = float(w) / 2, my = float(h) / 2;
     }
     syncFocus();
+  }
+
+  // ---- desktop controls -------------------------------------------------------
+  bool systemKey(SDL_Scancode sc) {  // work everywhere, even in a fullscreen game
+    if (!session) return false;      // nested: the host desktop has these
+    if (sc == SDL_SCANCODE_L && (held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI])) lock();
+    else if (sc == SDL_SCANCODE_VOLUMEUP) volume("set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+");
+    else if (sc == SDL_SCANCODE_VOLUMEDOWN) volume("set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+    else if (sc == SDL_SCANCODE_MUTE) volume("set-mute @DEFAULT_AUDIO_SINK@ toggle");
+    else return false;
+    return true;
+  }
+  void volume(const std::string& cmd) {
+    std::string out;
+    if (FILE* p = popen(("wpctl " + cmd + " 2>/dev/null && wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null").c_str(), "r")) {
+      char b[64];
+      while (fgets(b, sizeof b, p)) out += b;
+      pclose(p);
+    }
+    float v = 0;
+    std::erase_if(toasts, [](auto& t) { return t.text.starts_with("Volume") || t.text == "Muted"; });
+    if (std::sscanf(out.c_str(), "Volume: %f", &v) != 1) say("No sound device");
+    else say(out.find("MUTED") != std::string::npos ? "Muted" : "Volume " + std::to_string(int(std::lround(v * 100))) + "%", 1.5, true);
+  }
+  void lock() {  // the display server's own secure locker, not ours
+    helper({"busctl", "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "Lock"});
+  }
+
+  void openMenu(std::string title, std::vector<Item> items) {
+    menu = {std::move(title), std::move(items), 0};
+    std::fill(std::begin(held), std::end(held), false);
+  }
+  void menuPick(int i) {
+    auto act = menu.items[size_t(i)].act;
+    menu.items.clear();
+    if (act) act();
+  }
+  void menuMove(int d) {
+    int n = int(menu.items.size());
+    menu.sel = (menu.sel + d + n) % n;
+  }
+  void menuKey(SDL_Scancode sc) {
+    SDL_Keycode kc = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false);
+    if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) menuMove(-1);
+    else if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) menuMove(1);
+    else if (sc == SDL_SCANCODE_RETURN || kc == SDLK_E) menuPick(menu.sel);
+    else if (sc == SDL_SCANCODE_ESCAPE) menu.items.clear();
+  }
+
+  void doorMenu() {
+    auto leave = [this](Leave k) { return [this, k] { startLeaving(k); }; };
+    std::vector<Item> m{{"Stay", nullptr}};
+    if (!session) {
+      m.push_back({"Leave Cabin", leave(Leave::Logout)});
+    } else {
+      m.push_back({"Lock", [this] { lock(); }});
+      m.push_back({"Sleep", [this] { power("suspend"); }});
+      m.push_back({"Log out", leave(Leave::Logout)});
+      m.push_back({"Restart", leave(Leave::Restart)});
+      m.push_back({"Shut down", leave(Leave::Shutdown)});
+    }
+    if (refused != Leave::None) {
+      const char* n[] = {"", "Log out", "Restart", "Shut down"};
+      m.push_back({std::string(n[int(refused)]) + " anyway, losing unsaved work", [this] { after = refused; quit = true; }});
+    }
+    openMenu("Heading out?", m);
+  }
+  void benchMenu() {
+    std::vector<Item> m{{"Terminal", [this] { launchInTerminal("Terminal", {}); }},
+                        {"System monitor", [this] { launchInTerminal("System monitor", {findProgram("btop").empty() ? "top" : "btop"}); }}};
+    if (!findProgram("nmtui").empty()) m.push_back({"Network", [this] { launchInTerminal("Network", {"nmtui"}, "", "network-wireless"); }});
+    if (!findProgram("systemsettings").empty()) m.push_back({"Settings", [this] { launch("Settings", {"systemsettings"}, "", "systemsettings"); }});
+    openMenu("Workbench", m);
+  }
+  void power(const std::string& verb) {
+    if (privateBus) std::fprintf(stderr, "cabin: test run, not doing: systemctl %s\n", verb.c_str());
+    else helper({"systemctl", verb});
+  }
+
+  // Asks every app to close and leaves only once they all have, so an app with
+  // unsaved work can object. After that the door offers to leave anyway.
+  void startLeaving(Leave k) {
+    leaving = k;
+    refused = Leave::None;
+    leaveBy = now() + 8;
+    for (auto& c : table.waiting) if (c.window) wl.close(c.window);
+    std::erase_if(table.waiting, [](auto& c) { return !c.window; });
+    for (int i = 0; i < SlotTable::kSlots; ++i) closeSlot(i);
+    if (table.active >= 0) say("Closing apps...", 8);
+  }
+  void checkLeaving() {
+    if (leaving == Leave::None) return;
+    int i = table.find([](auto&) { return true; });
+    if (i < 0) {
+      after = leaving;
+      quit = true;
+    } else if (now() > leaveBy) {
+      refused = leaving;
+      leaving = Leave::None;
+      table.show(i);
+      say(table.slots[i]->name + " is still open. It may have unsaved work: check the TV", 10);
+    }
   }
 
   void closeSlot(int i) {
@@ -458,7 +621,8 @@ class Cabin {
       case Hit::Case: launchApp(apps[look.i]); break;
       case Hit::Slot: table.show(look.i); break;
       case Hit::Bazaar: launchInTerminal("Bazaar", {root + "/scripts/bazaar.sh"}); break;
-      case Hit::Bench: launchInTerminal("Workbench", findProgram("btop").empty() ? std::vector<std::string>{"top"} : std::vector<std::string>{"btop"}); break;
+      case Hit::Bench: benchMenu(); break;
+      case Hit::Door: doorMenu(); break;
       default: break;
     }
   }
@@ -472,7 +636,7 @@ class Cabin {
   // Monitor pixel -> TV plane -> Wayland window pixel.
   void pointer(float x, float y) {
     mx = x, my = y;
-    if (!modes.appHasInput() || !table.activeWindow()) return;
+    if (!modes.appHasInput() || !shown()) return;
     float t = std::tan(kFov / 2) * tvDistance(), a = float(w) / float(h);
     float u = .5f + (x / float(w) * 2 - 1) * a * t / kTvW;
     float v = .5f + (y / float(h) * 2 - 1) * t / kTvH;
@@ -483,7 +647,8 @@ class Cabin {
     static const uint32_t map[] = {0, 0x110, 0x112, 0x111, 0x113, 0x114};  // BTN_LEFT, MIDDLE, RIGHT, SIDE, EXTRA
     if (modes.mode() == Mode::Walk) {
       if (down && b == 1) {
-        if (!captured) captured = true;
+        if (!menu.items.empty()) menuPick(menu.sel);
+        else if (!captured) captured = true;
         else interact();
       }
     } else if (b < 6 && (modes.appHasInput() || !down)) {
@@ -492,6 +657,8 @@ class Cabin {
   }
   void wheel(int dx, int dy) {
     if (modes.appHasInput()) { wl.pointerAxis(dx, dy, ms()); return; }
+    if (!menu.items.empty()) { if (dy) menuMove(dy > 0 ? 1 : -1); return; }
+    if (look.kind == Hit::Tv && dy) volume(dy < 0 ? "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" : "set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     int bay = look.kind == Hit::Bay ? look.i : look.kind == Hit::Case ? int(apps[look.i].shelf) : -1;
     if (bay < 0) return;
     int pages = std::max(1, (int(bays[bay].size()) + kPerPage - 1) / kPerPage);
@@ -499,7 +666,7 @@ class Cabin {
   }
 
   void syncFocus() {
-    WindowId want = modes.appHasInput() ? table.activeWindow() : 0;
+    WindowId want = modes.appHasInput() ? shown() : 0;
     static WindowId had = 0;
     wl.focus(want);
     static uint32_t layout = 0;
@@ -570,6 +737,7 @@ class Cabin {
     };
     test(Hit::Tv, 0, kTv, {kTvW + .1f, kTvH + .1f, .12f}, 7);
     test(Hit::Bazaar, 0, {5, 1.3f, -2.8f}, {3, 2.6f, 2.4f}, 2.5f);
+    test(Hit::Door, 0, {-3.9f, 1.2f, kZ1 + .1f}, {1.6f, 2.4f, .2f}, 2.5f);
     test(Hit::Bench, 0, {5.9f, 1.2f, 2.2f}, {1.2f, 1.4f, 4}, 2.5f);
     for (int b = 0; b < kShelves; ++b) {
       test(Hit::Bay, b, {kX0 + .18f, 1.4f, kShelfZ + kBayW * (float(b) + .5f)}, {.36f, 2.6f, kBayW}, 3.2f);
@@ -588,7 +756,7 @@ class Cabin {
     bool grab = ((walk && captured) || (modes.appHasInput() && wl.pointerLocked())) && SDL_GetKeyboardFocus() == win;
     if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab);
     if (SDL_GetWindowKeyboardGrab(win) == walk) SDL_SetWindowKeyboardGrab(win, !walk);  // host shortcuts go to us
-    if (walk) {
+    if (walk && menu.items.empty()) {
       float f = float(held[SDL_SCANCODE_W] - held[SDL_SCANCODE_S]), s = float(held[SDL_SCANCODE_D] - held[SDL_SCANCODE_A]);
       if (float n = std::hypot(f, s); n > 0) {
         float v = (held[SDL_SCANCODE_LSHIFT] ? 4.6f : 2.6f) * dt / n, sy = std::sin(body.yaw), cy = std::cos(body.yaw);
@@ -599,6 +767,8 @@ class Cabin {
     }
     body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
     hostKeys.poll();
+    notifier.poll();
+    checkLeaving();
     syncFocus();
     syncCursor();
     if (modes.mode() == Mode::Full && !modes.settled()) pointer(mx, my);
@@ -606,8 +776,9 @@ class Cabin {
       nextSample = now() + 1;
       metrics.sample();
       paintPanel();
+      paintClock();
       for (int i = 0; i < SlotTable::kSlots; ++i)  // hidden apps tick at 1 Hz instead of stalling
-        if (table.slots[i] && table.slots[i]->window && i != table.active) wl.frameDone(table.slots[i]->window, ms());
+        if (table.slots[i] && table.slots[i]->window && table.slots[i]->window != shown()) wl.frameDone(table.slots[i]->window, ms());
     }
   }
   void tryMove(float dx, float dz) {
@@ -648,9 +819,30 @@ class Cabin {
     });
   }
 
+  void paintClock() {
+    char t[32];
+    time_t s = time(nullptr);
+    strftime(t, sizeof t, "%H:%M\n%a %-d %b", localtime(&s));
+    if (clockText == t) return;
+    clockText = t;
+    r.paint(clock, 256, 128, [&](cairo_t* c) {
+      cairo_set_source_rgb(c, .05, .04, .035);
+      cairo_paint(c);
+      PangoLayout* l = pango_cairo_create_layout(c);
+      auto nl = clockText.find('\n');
+      pango_layout_set_markup(l, ("<span font='Sans Bold 42'>" + clockText.substr(0, nl) + "</span>\n<span font='Sans 16'>" + clockText.substr(nl + 1) + "</span>").c_str(), -1);
+      pango_layout_set_width(l, 256 * PANGO_SCALE);
+      pango_layout_set_alignment(l, PANGO_ALIGN_CENTER);
+      cairo_set_source_rgb(c, 1, .86, .62);
+      cairo_move_to(c, 0, 12);
+      pango_cairo_show_layout(c, l);
+      g_object_unref(l);
+    });
+  }
+
   // ---- drawing --------------------------------------------------------------------------
   void draw() {
-    WindowId aw = table.activeWindow();
+    WindowId aw = shown();
     GLuint tv = aw ? wl.texture(aw) : 0;
     int tw = opt.tvW, th = opt.tvH;
     if (!tv) tv = idle.id, tw = idle.w, th = idle.h;
@@ -696,6 +888,9 @@ class Cabin {
     b(-4.2f, -.08f, -5.75f, 4, .16f, 3.3f, {.62f, .48f, .38f}, kWood), b(-3.9f, -.08f, 5.4f, 3.4f, .16f, 2.2f, {.55f, .40f, .29f}, kWood);
     b(0, -.4f, -20, 60, .1f, 31, {.35f, .48f, .27f}), b(0, -.4f, 20, 60, .1f, 31, {.35f, .48f, .27f});
     for (float x : {-5.25f, -4.2f, -3.15f}) b(x, 1.15f, kZ0 - .1f, .07f, 2.3f, .08f, kBlack);
+    b(-4.2f, 2.58f, kZ0 + .02f, .74f, .38f, .05f, kBlack);
+    r.quad(clock.id, {-4.2f, 2.58f, kZ0 + .048f}, {.35f, 0, 0}, {0, .175f, 0});
+    b(-4.78f, 1.1f, kZ1 + .75f, .06f, 2.2f, 1.3f, kOak, kWood);  // the front door, open
     plant(-5.8f, -6.6f), plant(-2.6f, -6.6f), plant(2.2f, -3.5f), plant(3.55f, 3.75f);
     b(-3.9f, .01f, 3.6f, 1.4f, .02f, .8f, {.60f, .44f, .27f});
     // TV wall
@@ -802,12 +997,13 @@ class Cabin {
     if (modes.mode() != Mode::Walk) return "";
     if (!captured) return "Click to look around";
     switch (look.kind) {
-      case Hit::Tv: return "[E] Use TV    [F] Fullscreen";
+      case Hit::Tv: return "[E] Use TV    [F] Fullscreen    Scroll: volume";
       case Hit::Case: return "[E] Start " + apps[look.i].name;
       case Hit::Bay: return bays[look.i].size() > kPerPage ? "Scroll for more" : "";
       case Hit::Slot: return "[E] Show " + table.slots[look.i]->name + "    [X] Close";
       case Hit::Bazaar: return "[E] Browse packages";
-      case Hit::Bench: return "[E] Open system monitor";
+      case Hit::Bench: return "[E] Workbench";
+      case Hit::Door: return session ? "[E] Lock, log out or shut down" : "[E] Leave";
       default: return "";
     }
   }
@@ -822,10 +1018,19 @@ class Cabin {
       auto d = r.text("•", int(18 * s));
       r.sprite(d.id, float(w - d.w) / 2, float(h - d.h) / 2, float(d.w), float(d.h), .8f);
     }
-    if (auto p = prompt(); !p.empty()) line(p, float(h) * .86f);
+    if (auto p = prompt(); !p.empty() && menu.items.empty()) line(p, float(h) * .86f);
     if (modes.mode() == Mode::Focus && modes.blend() <= 1.f)
       line(opt.bareF ? "Ctrl+Esc leave    F fullscreen    Ctrl+1-5 switch" : "Ctrl+Esc leave    Super+F fullscreen    Ctrl+1-5 switch", float(h) - 40 * s);
-    if (now() < toastUntil && modes.blend() < 2.f) line(toast, 24 * s);
+    std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
+    float y = 24 * s;
+    for (auto& t : toasts)
+      if (t.always || modes.blend() < 2.f) line(t.text, y), y += 44 * s;
+    if (!menu.items.empty()) {
+      float top = float(h) * .5f - float(menu.items.size() + 1) * 22 * s;
+      line(menu.title, top - 16 * s);
+      for (size_t i = 0; i < menu.items.size(); ++i)
+        line((int(i) == menu.sel ? "▸  " : "") + menu.items[i].label + (int(i) == menu.sel ? "  ◂" : ""), top + float(i + 1) * 44 * s);
+    }
     glDisable(GL_BLEND);
   }
 
@@ -840,6 +1045,14 @@ class Cabin {
       reap();
       SDL_Delay(10);
     }
+    for (int sig : {SIGTERM, SIGKILL}) {  // no app may outlive the desktop; each leads its own process group
+      bool any = false;
+      for (auto& s : table.slots)
+        if (s && s->pid > 0 && s->exitedAt < 0 && !s->argv.empty()) any |= !kill(-s->pid, sig);
+      if (!any) break;
+      for (int i = 0; i < 50; ++i) reap(), SDL_Delay(10);
+    }
+    for (pid_t p : helpers) if (p > 0) kill(-p, SIGTERM);
   }
 
   // ---- scripted runs (tests) ------------------------------------------------------------------
@@ -899,7 +1112,7 @@ class Cabin {
     int wins = 0, used = 0;
     for (auto& s : table.slots) used += bool(s), wins += s && s->window;
     WindowInfo i;
-    wl.info(table.activeWindow(), &i);
+    wl.info(shown(), &i);
     std::ostringstream o;
     o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " waiting=" << table.waiting.size()
       << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " title=" << i.title;
@@ -965,6 +1178,8 @@ class Cabin {
       } else if (cmd == "state") {
         std::printf("%s\n", state().c_str());
         std::fflush(stdout);
+      } else if (cmd == "toast") {  // passes when a toast containing the text is visible
+        if (std::none_of(toasts.begin(), toasts.end(), [&](auto& t) { return t.text.find(rest) != std::string::npos; })) fail("no toast: " + rest);
       } else if (cmd == "close") {
         if (table.active >= 0) closeSlot(table.active);
       } else if (cmd == "sh") {

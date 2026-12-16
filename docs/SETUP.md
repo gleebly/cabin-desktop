@@ -3,20 +3,36 @@
 ## Packages
 
     sudo pacman -S --needed base-devel wayland libxkbcommon libepoxy mesa \
-        sdl3 pango cairo libpng alacritty
+        sdl3 pango cairo libpng librsvg xorg-xwayland libxcb xcb-util-wm \
+        kwin polkit-kde-agent xdg-desktop-portal-gtk alacritty
     sudo pacman -S --needed vulkan-radeon btop flatpak paru   # optional
 
 Wayland protocol files are included in `protocols/`. GL must run on EGL (any
 current Mesa). Without a GPU render node Cabin falls back to shared memory.
 
-## Running
+## Installing the session
+
+    make
+    sudo make install
+
+This adds a "Cabin" entry to the login screen. Plasma stays as it is and remains
+selectable. Log out, choose Cabin in the session list, and log in.
+
+With automatic login you skip that list: log out once to reach it. Change the
+automatic session only after Cabin has proved itself, in `/etc/plasmalogin.conf`:
+`Session=cabin.desktop`.
+
+**If something goes wrong:** `Ctrl+Alt+F3` opens a text console. Log in there and run
+`loginctl terminate-session` with the Cabin session's number from `loginctl`, then
+choose Plasma. The log is `~/.local/state/cabin/session.log`.
+
+## Running in a window
 
     scripts/run.sh [--fullscreen] [--tv WxH] [--window WxH] [--bare-f]
 
-Use the script instead of `build/cabin`: it adds a private D-Bus session.
-Otherwise single-instance apps see their copy already running on the host and open
-their window there. Firefox also needs its own profile if it is already open
-outside (`firefox -P`).
+The script adds a private D-Bus session, so apps already running outside do not
+grab the new window. Firefox also needs its own profile then (`firefox -P`). The
+door only offers to leave: power controls belong to the desktop outside.
 
 ## Environment
 
@@ -24,36 +40,31 @@ Set for every app Cabin starts:
 
 | Variable | Value | Why |
 |---|---|---|
-| `WAYLAND_DISPLAY` | `wayland-N` | Cabin's socket |
-| `DISPLAY` | removed | keeps X11 apps from opening on the host |
+| `WAYLAND_DISPLAY`, `DISPLAY`, `XAUTHORITY` | Cabin's own | where windows go |
 | `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP` | `wayland`, `Cabin` | toolkits, `OnlyShowIn`, portals |
-| `GDK_BACKEND`, `QT_QPA_PLATFORM`, `SDL_VIDEO_DRIVER` | `wayland` | GTK, Qt, SDL |
-| `MOZ_ENABLE_WAYLAND` | `1` | older Firefox |
-| `ELECTRON_OZONE_PLATFORM_HINT` | `wayland` | older Electron |
+| `QT_QPA_PLATFORM` | `wayland;xcb` | Wayland first, X11 if needed |
+| `MOZ_ENABLE_WAYLAND`, `ELECTRON_OZONE_PLATFORM_HINT` | `1`, `auto` | older Firefox and Electron |
+
+SDL and GTK are left to choose, because forcing Wayland breaks older X11 games.
 
 Read by Cabin:
 
 | Variable | Use |
 |---|---|
-| `XKB_DEFAULT_LAYOUT`, `XKB_DEFAULT_VARIANT` | keyboard layout inside apps, e.g. `de`; default is `us` |
+| `CABIN_AUTH_AGENT` | password prompt program; default is KDE's |
 | `CABIN_TERMINAL` | terminal for the Bazaar and Workbench; default is the first of kitty, foot, alacritty, konsole |
+
+The keyboard layout is taken from KWin, or from the desktop outside.
 
 ## Portals
 
-File pickers and "open link" go through xdg-desktop-portal, chosen by desktop name.
-Create `~/.config/xdg-desktop-portal/cabin-portals.conf`:
-
-    [preferred]
-    default=gtk
-
-and install `xdg-desktop-portal-gtk`. This setup has not been tested yet. Screen
-sharing from inside Cabin does not work: it needs a capture protocol that the
-compositor does not offer yet.
+The install adds `cabin-portals.conf`, which selects the GTK file picker. Not yet
+tested in a real login. Screen sharing does not work yet.
 
 ## Troubleshooting
 
-- **An app never appears**: Cabin reports it after 3 s. Usual causes are an X11-only
-  app or one already running outside.
+- **An app never appears**: Cabin says so 3 s after it exits. In a window,
+  the usual cause is a copy already running outside.
 - **`dmabuf off` at startup**: GL is running in software. Check `eglinfo -B`.
 - **What an app is saying**: `WAYLAND_DEBUG=1 scripts/run.sh` logs its protocol traffic.
 - **GPU shows n/a** on the workbench: the driver has no `gpu_busy_percent`, as in a VM.

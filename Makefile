@@ -1,7 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -g
 PKGS = wayland-server xkbcommon epoxy egl xcb xcb-composite xcb-res xcb-icccm xcb-xfixes
-APP_PKGS = sdl3 pangocairo libpng librsvg-2.0 wayland-client
+APP_PKGS = sdl3 pangocairo libpng librsvg-2.0 wayland-client libsystemd
 WARN = -Wall -Wextra -Wno-missing-field-initializers -Wno-maybe-uninitialized
 B = build
 PROTO = xdg-shell linux-dmabuf-v1 viewporter xdg-decoration-unstable-v1 \
@@ -25,7 +25,7 @@ $(B)/compositor.o $(B)/xwm.o: $(B)/%.o: core/%.cpp $(PH)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
 $(B)/%.o: app/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
-$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/desktop.o $(B)/hostkeys.o $(B)/icons.o $(CORE)
+$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/desktop.o $(B)/hostkeys.o $(B)/icons.o $(B)/notify.o $(CORE)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 $(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/*.h | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp -o $@
@@ -37,7 +37,25 @@ $(B)/testclient: tests/testclient.c | $(B)
 e2e: $(B)/cabin $(B)/testclient
 	scripts/e2e.sh
 	scripts/e2e-x11.sh
+	scripts/e2e-session.sh
 clean:
 	rm -rf $(B)
-.PHONY: all test e2e clean
+
+# Adds "Cabin" to the login screen. Other desktops are left alone.
+DESTDIR ?=
+PREFIX ?= /usr/local
+LIB = $(DESTDIR)$(PREFIX)/lib/cabin
+install: $(B)/cabin
+	install -Dm755 $(B)/cabin $(LIB)/bin/cabin
+	install -Dm755 scripts/bazaar.sh $(LIB)/scripts/bazaar.sh
+	install -Dm755 session/cabin-session $(DESTDIR)$(PREFIX)/bin/cabin-session
+	install -Dm644 session/cabin-session.target $(DESTDIR)$(PREFIX)/lib/systemd/user/cabin-session.target
+	install -Dm644 session/cabin.desktop $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop
+	install -Dm644 session/cabin-portals.conf $(DESTDIR)/usr/share/xdg-desktop-portal/cabin-portals.conf
+uninstall:
+	rm -f $(LIB)/bin/cabin $(LIB)/scripts/bazaar.sh $(DESTDIR)$(PREFIX)/bin/cabin-session \
+	  $(DESTDIR)$(PREFIX)/lib/systemd/user/cabin-session.target $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop \
+	  $(DESTDIR)/usr/share/xdg-desktop-portal/cabin-portals.conf
+	-rmdir $(LIB)/bin $(LIB)/scripts $(LIB)
+.PHONY: all test e2e clean install uninstall
 -include $(B)/*.d
