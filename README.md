@@ -13,6 +13,11 @@ follows the clock: sun through the patio doors by day, lamps and stars at night.
 |---|---|
 | ![The shelf](docs/img/shelf.png) | ![The Bazaar](docs/img/bazaar.png) |
 
+The record player plays YouTube. Copy a link to a song or a playlist, paste it at the
+player, and it becomes a record on your wall with its cover on the sleeve and the disc:
+
+![Records on the wall, one of them playing](docs/img/records.png)
+
 With more than one monitor the room goes on to the left and right, and any app can have
 a side monitor to itself:
 
@@ -61,11 +66,13 @@ young: keep another desktop installed next to it.
 | Front door | `E` to lock, sleep, log out, restart or shut down |
 | Workbench | `E` for a terminal, system monitor, network or settings |
 | Bazaar | `E` opens the shop: type to search, `Enter` installs or opens, `Del` removes, `Tab` for installed programs and updates, or use the mouse |
+| Record player | `E` opens it: `Ctrl+V` pastes a YouTube link, typing searches, `Enter` plays. It also offers the link you copied last. Looking at the player, `X` pauses, `N` goes to the next song and scrolling sets its own volume |
+| Records | `E` plays the one you look at, `X` takes it off the wall. Ten stand there; the player lists them all |
 | Couch | `E` to sit down, walk to stand up |
 | TV bench | Background apps show their tray icons here: `E` opens one, `X` shows its menu |
 | Using the TV | `Ctrl+1` to `9` switch app, `Ctrl+0` goes through the pile, `Ctrl+Shift` and a number moves the app there, `Super+F` fullscreen, `Ctrl+Esc` stand up |
 | Side monitors | `Super+Left` or `Super+Right` sends the app you use one monitor over, or the case you look at on the coffee table. It stays there while you walk. At the TV the mouse crosses all monitors; click an app to type in it |
-| Anywhere | Tap `Super` and type to find an app, switch to one, or shut down (`/` also works while walking) |
+| Anywhere | Tap `Super` and type to find an app, switch to one, play a record, or shut down (`/` also works while walking) |
 | Anywhere | `Super+L` locks; volume and media keys work |
 
 `--bare-f` makes plain `F` toggle fullscreen while using the TV. Apps then never
@@ -77,4 +84,4 @@ receive the letter f, which is why it is not the default. `Super` always belongs
 
 Tests: `make test` for logic, and `make e2e` for everything else with real apps:
 Wayland and X11 windows, game input, clipboard, search, tray, the Bazaar with a
-stand-in pacman, and the whole login session in a virtual KWin. They run offscreen and never touch your own session.
+stand-in pacman, the record player with a stand-in YouTube, and the whole login session in a virtual KWin. They run offscreen and never touch your own session.

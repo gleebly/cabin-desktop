@@ -1,6 +1,7 @@
 #include <cstdio>
 
 #include "desktop.h"
+#include "link.h"
 #include "modes.h"
 #include "search.h"
 #include "slots.h"
@@ -130,6 +131,18 @@ int main() {
     for (uint32_t i = 0; i < SlotTable::kPlaces + 1; ++i) t.place(app("b", i + 1));
     t.show(0), t.move(1), t.remove(0);
     CHECK(t.slots[0] && t.on(1) < 0);  // the one from the pile moves into the place, not onto the monitor
+  }
+
+  // Links to YouTube
+  {
+    auto song = [](const char* s) { return youtubeLink(s).song; };
+    for (const char* s : {"https://www.youtube.com/watch?v=aqz-KE-bpKQ", "http://youtube.com/watch?app=desktop&v=aqz-KE-bpKQ&t=3s", "youtu.be/aqz-KE-bpKQ?si=x", " https://music.youtube.com/watch?v=aqz-KE-bpKQ\n",
+                          "https://m.youtube.com/shorts/aqz-KE-bpKQ", "https://www.YouTube.com/live/aqz-KE-bpKQ?feature=share"}) CHECK(song(s) == "aqz-KE-bpKQ");
+    Link l = youtubeLink("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLabc_-1&index=2");
+    CHECK(l.song == "aqz-KE-bpKQ" && l.list == "PLabc_-1" && l.url == "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLabc_-1&index=2");
+    CHECK(youtubeLink("music.youtube.com/playlist?list=OLAK5uy").list == "OLAK5uy" && youtubeLink("https://www.youtube.com/@somebody"));
+    for (const char* s : {"", "lofi beats", "youtube", "https://www.youtube.com/", "https://www.youtube.com/feed/subscriptions", "https://youtu.be/short", "https://evil.example/watch?v=aqz-KE-bpKQ", "https://youtube.com.evil.example/watch?v=aqz-KE-bpKQ",
+                          "--exec=x youtu.be/aqz-KE-bpKQ", "file:///youtu.be/aqz-KE-bpKQ"}) CHECK(!youtubeLink(s));
   }
 
   std::printf("%d checks, %d failed\n", checks, fails);

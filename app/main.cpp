@@ -1,6 +1,7 @@
 // Cabin: a desktop you walk around in. Ties together SDL (window and input), the
 // renderer, the mode state machine, the coffee table and the nested compositor.
 #include <SDL3/SDL.h>
+#include <fcntl.h>
 #include <pango/pangocairo.h>
 #include <spawn.h>
 #include <sys/utsname.h>
@@ -20,6 +21,8 @@
 #include <sstream>
 
 #include "bazaar.h"
+#include "link.h"
+#include "music.h"
 #include "compositor.h"
 #include "desktop.h"
 #include "hostkeys.h"
@@ -54,7 +57,7 @@ constexpr uint8_t kHid[232] = {
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     29,42,56,125,97,54,100,126};
 
-enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray, Sofa, Patio };
+enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray, Sofa, Patio, Player, Record };
 enum class Leave { None, Logout, Restart, Shutdown };
 struct Target { Hit kind = Hit::None; int i = 0; float t = 0; };
 
@@ -192,9 +195,11 @@ class Cabin {
   struct Found { std::string label; int score; std::function<void()> act; };
   struct { bool open = false; std::string query; std::vector<Found> found; int sel = 0; } search;
   Bazaar bazaar;
+  Music music;
+  struct { int fd = -1; std::string text; double until = 0; std::function<void(const std::string&)> done; } pasting;
   Renderer::Tex cardDrawn;  // the search box or menu on screen, and where
   float cardX = 0, cardY = 0;
-  bool panelOpen() const { return search.open || !menu.items.empty() || bazaar.isOpen(); }  // something wants the keys and the pointer
+  bool panelOpen() const { return search.open || !menu.items.empty() || bazaar.isOpen() || music.isOpen(); }  // something wants the keys and the pointer
   bool appInput() const { return modes.appHasInput() && !panelOpen(); }
 
   // On the sofa. Moving there and back takes a moment.
@@ -361,6 +366,15 @@ class Cabin {
         if (a.id == id) { launchApp(a), goToTv(); return; }
       say("It will be on the shelf in a moment");
     };
+    music.script = root + "/scripts/music.sh";
+    music.say = [this](auto& t) {
+      bool title = t.starts_with("♪");  // one at a time, and not over the panel, which shows it
+      if (title) std::erase_if(toasts, [](auto& x) { return x.text.starts_with("♪"); });
+      if (!title || !music.isOpen()) say(t, 4);
+    };
+    music.get = [this](auto& program) { bazaar.open(program); };
+    music.copied = [this] { readClipboard([this](auto& t) { music.offer(t); }); };
+    music.init();
     ev.mapped = [this](WindowId id, pid_t pid) { onMapped(id, pid); };
     ev.unmapped = [this](WindowId id) { onUnmapped(id); };
     hostKeys.init(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)));
@@ -577,7 +591,7 @@ class Cabin {
   void reap() {
     int status;
     for (pid_t p; (p = waitpid(-1, &status, WNOHANG)) > 0;) {
-      bazaar.exited(p, status);
+      bazaar.exited(p, status), music.exited(p);
       for (auto& s : table.slots) if (s && s->pid == p) s->exitedAt = now();
     }
     for (int i = 0; i < SlotTable::kSlots; ++i) {
@@ -612,7 +626,7 @@ class Cabin {
         break;
       case SDL_EVENT_KEY_DOWN:
       case SDL_EVENT_KEY_UP:
-        if (!e.key.repeat || search.open || bazaar.isOpen()) key(e.key.scancode, e.key.down);  // clients do their own repeat
+        if (!e.key.repeat || search.open || bazaar.isOpen() || music.isOpen()) key(e.key.scancode, e.key.down);  // clients do their own repeat
         break;
       case SDL_EVENT_MOUSE_MOTION: {
         int on = screenOf(e.motion.windowID);
@@ -697,9 +711,14 @@ class Cabin {
       if (!panelOpen()) moveApp(sc == SDL_SCANCODE_LEFT ? -1 : 1);
       return;
     }
+    if (panelOpen() && (held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL]) && SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false) == SDLK_V) {
+      readClipboard([this](auto& t) { pasteInto(t); });
+      return;
+    }
     if (!menu.items.empty()) { menuKey(sc); return; }
     if (search.open) { searchKey(sc); return; }
     if (bazaar.isOpen()) { bazaar.key(sc, typed(sc)); syncFocus(); return; }
+    if (music.isOpen()) { music.key(sc, typed(sc)); syncFocus(); return; }
     if (seated && modes.mode() == Mode::Walk && (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_W || sc == SDL_SCANCODE_A || sc == SDL_SCANCODE_S || sc == SDL_SCANCODE_D)) { standUp(); return; }
     KeyPress k;
     k.ctrl = held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL];
@@ -730,6 +749,13 @@ class Cabin {
         else if (kc == SDLK_SLASH) toggleSearch();
         else if (sc == SDL_SCANCODE_X && look.kind == Hit::Tray) tray.openMenu(size_t(look.i));
         else if (sc == SDL_SCANCODE_X && look.kind == Hit::Slot && !carrying) closeSlot(look.i);
+        else if (kc == SDLK_X && look.kind == Hit::Player) music.toggle();
+        else if (kc == SDLK_N && (look.kind == Hit::Player || look.kind == Hit::Record)) music.skip(1);
+        else if (kc == SDLK_X && look.kind == Hit::Record && look.i < int(music.records().size()))
+          openMenu("Take " + Music::brief(music.records()[size_t(look.i)].title, 30) + " off the wall?",
+                   {{"Keep it", nullptr}, {"Remove it", [this, id = music.records()[size_t(look.i)].id] {
+                      for (size_t k = 0; k < music.records().size(); ++k) if (music.records()[k].id == id) { music.remove(k); break; }
+                    }}});
         else if (kc == SDLK_M) carrying = !carrying && look.kind == Hit::Slot && table.slots[look.i] ? table.slots[look.i]->id : 0;
         break;
     }
@@ -776,7 +802,7 @@ class Cabin {
   // ---- type to find --------------------------------------------------------------
   void toggleSearch() {
     if (!menu.items.empty()) { menu.items.clear(); return; }
-    bazaar.close();
+    bazaar.close(), music.close();
     search.open = !search.open;
     search.query.clear();
     if (search.open) std::fill(std::begin(held), std::end(held), false), runSearch();
@@ -802,7 +828,13 @@ class Cabin {
     if (!search.query.empty()) {
       for (auto& a : apps) add(a.name, a.name, a.comment, 0, [this, a] { launchApp(a); goToTv(); });
       add("Bazaar: install \"" + search.query + "\"", search.query, "", -95, [this, q = search.query] { bazaar.open(q); });
+      add("YouTube: find \"" + search.query + "\"", search.query, "", -96, [this, q = search.query] { music.open(), music.paste(q); });
+      if (youtubeLink(search.query)) f.push_back({"Play this link on the record player", 999, [this, q = search.query] { music.playLink(q); }});
+      for (size_t i = 0; i < music.records().size(); ++i)
+        add("Play " + music.records()[i].title + "  (record)", music.records()[i].title, "record music", 3, [this, i] { music.play(i); });
       auto act = [&](const char* n, std::function<void()> fn) { add(n, n, "", -5, std::move(fn)); };
+      if (music.on()) act(music.playing() ? "Pause the music" : "Play the music", [this] { music.toggle(); }), act("Next song", [this] { music.skip(1); });
+      act("Record player", [this] { music.open(); });
       if (session) {
         act("Lock", [this] { lock(); });
         act("Sleep", [this] { power("suspend"); });
@@ -856,6 +888,9 @@ class Cabin {
     else if (sc == SDL_SCANCODE_VOLUMEUP) volume("set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+");
     else if (sc == SDL_SCANCODE_VOLUMEDOWN) volume("set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     else if (sc == SDL_SCANCODE_MUTE) volume("set-mute @DEFAULT_AUDIO_SINK@ toggle");
+    else if (sc == SDL_SCANCODE_MEDIA_PLAY_PAUSE && music.recent()) music.toggle();
+    else if (sc == SDL_SCANCODE_MEDIA_NEXT_TRACK && music.recent()) music.skip(1);
+    else if (sc == SDL_SCANCODE_MEDIA_PREVIOUS_TRACK && music.recent()) music.skip(-1);
     else if (sc == SDL_SCANCODE_MEDIA_PLAY_PAUSE || sc == SDL_SCANCODE_MEDIA_PLAY || sc == SDL_SCANCODE_MEDIA_PAUSE) tray.media("PlayPause");
     else if (sc == SDL_SCANCODE_MEDIA_NEXT_TRACK) tray.media("Next");
     else if (sc == SDL_SCANCODE_MEDIA_PREVIOUS_TRACK) tray.media("Previous");
@@ -873,6 +908,33 @@ class Cabin {
     std::erase_if(toasts, [](auto& t) { return t.text.starts_with("Volume") || t.text == "Muted"; });
     if (std::sscanf(out.c_str(), "Volume: %f", &v) != 1) say("No sound device");
     else say(out.find("MUTED") != std::string::npos ? "Muted" : "Volume " + std::to_string(int(std::lround(v * 100))) + "%", 1.5, true);
+  }
+  // The text copied last, in any app. It comes from that app, so it takes a moment.
+  void readClipboard(std::function<void(const std::string&)> done) {
+    if (pasting.fd >= 0) close(pasting.fd);
+    pasting = {};
+    int p[2];
+    if (pipe2(p, O_CLOEXEC)) return;
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    pasting = {p[0], "", now() + 2, std::move(done)};
+    wl.paste(p[1]);
+  }
+  void pollPaste() {
+    char b[4096];
+    while (pasting.fd >= 0) {
+      ssize_t n = read(pasting.fd, b, sizeof b);
+      if (n > 0 && pasting.text.size() < 8192) { pasting.text.append(b, size_t(n)); continue; }
+      if (n < 0 && errno == EAGAIN && now() < pasting.until) return;
+      close(pasting.fd), pasting.fd = -1;
+      if (!pasting.text.empty()) stir(), pasting.done(std::exchange(pasting.text, ""));
+    }
+  }
+  void pasteInto(std::string t) {
+    t.erase(std::find_if(t.begin(), t.end(), [](char c) { return c == '\n' || c == '\r'; }), t.end());
+    if (search.open) {
+      if (search.query.size() + t.size() < 300) search.query += t, runSearch();
+    } else if (music.isOpen()) music.paste(t);
+    else if (bazaar.isOpen() && t.size() < 200) bazaar.key(SDL_SCANCODE_UNKNOWN, t);
   }
   void lock() {  // the display server's own secure locker, not ours
     helper({"busctl", "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "Lock"});
@@ -976,6 +1038,11 @@ class Cabin {
         else table.show(look.i);
         break;
       case Hit::Bazaar: std::fill(std::begin(held), std::end(held), false), bazaar.open(); break;
+      case Hit::Player: std::fill(std::begin(held), std::end(held), false), music.open(); break;
+      case Hit::Record:
+        if (onPlayer(look.i)) music.toggle();
+        else music.play(size_t(look.i));
+        break;
       case Hit::Sofa: sitDown(); break;
       case Hit::Bench: benchMenu(); break;
       case Hit::Door: doorMenu(); break;
@@ -987,6 +1054,8 @@ class Cabin {
       default: break;
     }
   }
+
+  bool onPlayer(int i) const { return music.on() && music.on()->id == music.records()[size_t(i)].id; }
 
   void sitDown() {
     V3 at = body.pos + body.forward() * look.t;
@@ -1050,6 +1119,8 @@ class Cabin {
     if (!menu.items.empty() || search.open) {
       int i = cardRow();
       if (!menu.items.empty() ? i >= 0 && i < int(menu.items.size()) : i >= 0 && i < int(search.found.size())) (menu.items.empty() ? search.sel : menu.sel) = i;
+    } else if (music.isOpen()) {
+      music.point(x, y);
     } else {
       bazaar.point(x, y);
     }
@@ -1058,7 +1129,7 @@ class Cabin {
     if (down) superAlone = false;
     if (panelOpen()) {
       if (!down || b != 1) return;
-      if (menu.items.empty() && !search.open) { bazaar.click(); return; }
+      if (menu.items.empty() && !search.open) { music.isOpen() ? music.click() : bazaar.click(); return; }
       int i = cardRow();
       if (i == -2) {
         if (menu.items.empty()) toggleSearch();
@@ -1084,8 +1155,14 @@ class Cabin {
     if (!menu.items.empty()) { if (dy) menuMove(dy > 0 ? 1 : -1); return; }
     if (search.open) return;
     if (bazaar.isOpen()) { if (dy) bazaar.wheel(dy); return; }
+    if (music.isOpen()) { if (dy) music.wheel(dy); return; }
     if (appInput()) { wl.pointerAxis(dx, dy, ms()); return; }
     if (look.kind == Hit::Tv && dy) volume(dy < 0 ? "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" : "set-volume @DEFAULT_AUDIO_SINK@ 5%-");
+    if (look.kind == Hit::Player && dy) {
+      music.louder(dy < 0 ? 5 : -5);
+      std::erase_if(toasts, [](auto& t) { return t.text.starts_with("Record player volume"); });
+      say("Record player volume " + std::to_string(music.volume()) + "%", 1.5);
+    }
     int bay = look.kind == Hit::Bay ? look.i : look.kind == Hit::Case ? int(apps[look.i].shelf) : -1;
     if (bay < 0) return;
     int pages = std::max(1, (int(bays[bay].size()) + kPerPage - 1) / kPerPage);
@@ -1191,6 +1268,8 @@ class Cabin {
     test(Hit::Patio, 0, kPatio, {2.2f, 2.3f, .1f}, 2.5f);
     if (!seated) test(Hit::Sofa, 0, {0, .15f, 1.40f}, {3.9f, 1, .80f}, 2.8f, -9), test(Hit::Sofa, 1, {-1.6f, .15f, .35f}, {.75f, 1, 1.3f}, 2.8f, -9);  // only if nothing else is meant
     test(Hit::Bench, 0, {5.9f, 1.2f, 2.2f}, {1.2f, 1.4f, 4}, 2.5f);
+    test(Hit::Player, 0, {1.55f, .5f, kZ1 - .25f}, {1.75f, 1.0f, .5f}, 2.8f);
+    for (int i = 0; i < std::min(kRecords, int(music.records().size())); ++i) test(Hit::Record, i, recordAt(i) - V3{.02f, 0, 0}, {.36f, .36f, .08f}, 3.4f, .1f);
     for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) test(Hit::Tray, i, trayPos(i), {.15f, .15f, .1f}, 4.5f, .3f);
     for (int b = 0; b < kShelves; ++b) {
       test(Hit::Bay, b, {kX0 + .18f, 1.4f, kShelfZ + kBayW * (float(b) + .5f)}, {.36f, 2.6f, kBayW}, 3.2f);
@@ -1251,7 +1330,7 @@ class Cabin {
     hostKeys.poll();
     notifier.poll();
     tray.poll();
-    bazaar.poll(now());
+    bazaar.poll(now()), music.poll(now()), pollPaste();
     checkLeaving();
     syncFocus();
     syncCursor();
@@ -1534,7 +1613,7 @@ class Cabin {
   // Cases, signs and books. Built again only when something moved.
   void arrange() {
     bool walk = modes.mode() == Mode::Walk;
-    bool on = walk && (look.kind == Hit::Case || look.kind == Hit::Slot);
+    bool on = walk && (look.kind == Hit::Case || look.kind == Hit::Slot || look.kind == Hit::Record);
     if (on && (look.kind != lifted.kind || look.i != lifted.i)) lifted = look, lift = 0;
     lift = std::clamp(lift + (on ? .14f : -.14f), 0.f, 1.f);
     size_t key = 1469598103934665603u;
@@ -1551,9 +1630,11 @@ class Cabin {
         s->rest = p;
         mixIn(flown(i) < 1);
       }
+    for (int i = 0; i < std::min(kRecords, int(music.records().size())); ++i) mixIn(std::hash<std::string>{}(music.records()[size_t(i)].id)), mixIn(onPlayer(i));
+    mixIn(music.on() != nullptr);
     mixIn(size_t(slid * 8));  // a sliding door takes its shadow along in a few steps
     size_t shape = key;
-    mixIn(size_t(slid * 1000));
+    mixIn(size_t(slid * 1000)), mixIn(size_t(music.arm() * 500));
     for (int i = 0; i < SlotTable::kSlots; ++i) if (table.slots[i]) mixIn(size_t(flown(i) * 1000));
     mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
     if (key == movingKey) return;
@@ -1578,13 +1659,24 @@ class Cabin {
       moving.box({p.x, .0885f, p.z}, {.262f, .006f, .362f}, aim ? V3{1, .72f, .25f} : act ? V3{.30f, 1, .55f} : V3{.10f, .42f, .24f}, kGlow, .002f);
       moving.box({p.x, .0895f, p.z}, {.246f, .007f, .346f}, {.17f, .12f, .09f}, kGloss, .002f);
     }
-    for (int i = 0; i < SlotTable::kSlots; ++i) {
-      if (!table.slots[i]) continue;
-      Pose q = casePose(i);
+    auto slab = [&](const Pose& q, float thick, V3 color, Material mat, float round) {
       size_t first = moving.v.size();
-      moving.box({}, {q.w, q.h, .022f}, hashColor(table.slots[i]->name) * .55f, kGloss, .005f);
+      moving.box({}, {q.w, q.h, thick}, color, mat, round);
       auto turn = [&](V3 a) { return q.r * a.x + q.u * a.y + cross(q.r, q.u) * a.z; };
       for (size_t k = first; k < moving.v.size(); ++k) moving.v[k].p = q.c + turn(moving.v[k].p), moving.v[k].n = turn(moving.v[k].n);
+    };
+    for (int i = 0; i < SlotTable::kSlots; ++i)
+      if (table.slots[i]) slab(casePose(i), .022f, hashColor(table.slots[i]->name) * .55f, kGloss, .005f);
+    for (int i = 0; i < std::min(kRecords, int(music.records().size())); ++i)
+      if (!onPlayer(i)) slab(sleeve(i), .007f, {.88f, .85f, .79f}, kCard, .002f);
+    if (music.on()) slab(sleeve(-1), .007f, {.88f, .85f, .79f}, kCard, .002f);
+    {  // the arm of the record player, from its rest to the first song and on to the last
+      float a = music.arm(), turn = a < 1 ? mix(.86f, .575f, smooth(0, 1, a)) : mix(.575f, .40f, a - 1), up = .012f * std::sin(std::min(1.f, a) * 3.1416f);
+      V3 pivot{1.42f, kPlatter.y + .012f, kPlatter.z + .13f}, to = kPlatter - pivot;
+      float th = std::atan2(to.z, to.x) + turn;
+      V3 d{std::cos(th), 0, std::sin(th)}, tip = pivot + d * .235f + V3{0, up - .004f, 0}, side{-d.z, 0, d.x};
+      moving.tube(pivot - d * .035f, tip - d * .03f, .0042f, .0036f, {.82f, .82f, .80f}, kSatin, 8), moving.tube(pivot - d * .060f, pivot - d * .030f, .012f, .012f, {.30f, .30f, .31f}, kSatin, 14);
+      moving.tube(tip - d * .03f, tip + side * .006f, .006f, .005f, kBlack, kSatin, 8);
     }
     moving.at({});
     patioLeaf(moving, leafAt(smooth(0, 1, slid)));
@@ -1621,6 +1713,12 @@ class Cabin {
     Pose p{mix(f.from, slotCase(i), g), {k, 0, k - 1}, {0, 1 - k, -k}, mix(.150f, .228f, k), mix(.212f, .312f, k)};
     p.c.y += (f.flat ? .35f : .9f) * g * (1 - g);
     p.r = t < 1 && !f.flat ? unit(p.r + V3{0, .35f * std::sin(k * 3.1416f), 0}) : p.r, p.u = unit(p.u - p.r * dot(p.u, p.r));
+    return p;
+  }
+  Pose sleeve(int i) const {  // on its ledge; -1: next to the player, leaning against the wall
+    if (i < 0) return {{1.76f, .52f + kSleeve / 2 - .004f, kZ1 - .105f}, {-1, 0, 0}, unit({0, 1, .22f}), kSleeve, kSleeve};
+    Pose p{recordAt(i), {-1, 0, 0}, {0, 1, 0}, kSleeve, kSleeve};
+    if (lifted.kind == Hit::Record && lifted.i == i) p.c = p.c + V3{0, .035f, -.02f} * lift;
     return p;
   }
   static V3 tint(int b) {
@@ -1689,6 +1787,24 @@ class Cabin {
       for (auto& [k, x] : trayTex) glDeleteTextures(1, &x.tex.id);
       trayTex.clear();
     }
+    GLuint vinyl = music.disc(r).id;
+    auto sleeveOf = [&](int i, const Music::Song& s) {
+      Pose q = sleeve(i);
+      V3 n = cross(q.r, q.u);
+      if (i >= 0) scene.picture(vinyl, q.c + q.r * .062f, q.r * .143f, q.u * .143f, Scene::Lit);  // looks out of its sleeve
+      scene.picture(music.cover(r, s).id, q.c + n * .0045f, q.r * (q.w / 2 - .002f), q.u * (q.h / 2 - .002f), Scene::Lit);
+    };
+    for (int i = 0; i < std::min(kRecords, int(music.records().size())); ++i)
+      if (!onPlayer(i)) sleeveOf(i, music.records()[size_t(i)].songs[0]);
+    if (music.on()) {
+      float a = music.angle(), ca = .145f * std::cos(a), sa = .145f * std::sin(a);
+      scene.picture(vinyl, kPlatter, {-ca, 0, -sa}, {-sa, 0, ca}, Scene::Lit);
+      sleeveOf(-1, *music.song());
+    }
+    if (music.records().empty()) {
+      auto t = r.text("Your records will stand here", 48, true);
+      scene.picture(t.id, recordAt(2) - V3{.02f, .06f, 0}, {-.045f * float(t.w) / float(t.h), 0, 0}, {0, .045f, 0}, Scene::Lit);
+    }
     V3 still = leafAt(1) - V3{.04f, 0, .065f}, leaf = leafAt(smooth(0, 1, slid));
     if (bool out = body.pos.z < kPatio.z; out) std::swap(still, leaf);  // the farther one first
     for (V3 c : {still, leaf}) scene.picture(clock.id, c + V3{0, .02f, 0}, {kLeafW / 2 - .06f, 0, 0}, {0, kLeafH / 2 - .06f, 0}, Scene::Glass);
@@ -1712,6 +1828,15 @@ class Cabin {
         if (look.i == SlotTable::kPile && table.piled() > 1) return "[E]  Choose from " + std::to_string(table.piled()) + " apps     [M]  Move " + table.slots[look.i]->name + "     [X]  Close it";
         return "[E]  Show " + table.slots[look.i]->name + "     [M]  Move     [X]  Close";
       case Hit::Bazaar: return "[E]  Browse packages";
+      case Hit::Player:
+        if (!music.on()) return "[E]  Records and YouTube";
+        return std::string("[E]  Records     [X]  ") + (music.playing() ? "Pause" : "Play") + "     [N]  Next     Scroll: volume";
+      case Hit::Record: {
+        if (look.i >= int(music.records().size())) return "";
+        if (onPlayer(look.i)) return music.playing() ? "[E]  Pause     [N]  Next" : "[E]  Play     [N]  Next";
+        auto& x = music.records()[size_t(look.i)];
+        return "[E]  Play " + Music::brief(x.title, 44) + (x.songs.size() > 1 ? " (" + std::to_string(x.songs.size()) + " songs)" : "") + "     [X]  Remove";
+      }
       case Hit::Sofa: return "[E]  Sit down";
       case Hit::Bench: return "[E]  Workbench";
       case Hit::Tray: return look.i < int(tray.items().size()) ? "[E]  " + tray.items()[size_t(look.i)].name() + "     [X]  Menu" : "";
@@ -1732,10 +1857,10 @@ class Cabin {
       r.sprite(d.id, float(w - d.w) / 2, float(h - d.h) / 2, float(d.w), float(d.h), .8f);
     }
     if (auto p = prompt(); !p.empty()) line(p, float(h) * .86f);
-    if (modes.mode() == Mode::Focus && modes.blend() <= 1.f && !bazaar.isOpen())
+    if (modes.mode() == Mode::Focus && modes.blend() <= 1.f && !bazaar.isOpen() && !music.isOpen())
       line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+0-9]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+0-9]  switch" + std::string(side[0].win || side[1].win ? "     [Super+←→]  move" : "") + "     [Super]  search", float(h) - 46 * s);
     std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
-    bazaar.draw(r, w, h);
+    bazaar.draw(r, w, h), music.draw(r, w, h);
     float y = 24 * s;
     for (auto& t : toasts)
       if (t.always || modes.blend() < 2.f) line(t.text, y), y += 44 * s;
@@ -1756,6 +1881,7 @@ class Cabin {
 
   void shutdown() {
     if (!gl) { SDL_Quit(); return; }
+    music.shutdown();
     modes.leave();
     for (int i = 0; i < SlotTable::kSlots; ++i) closeSlot(i);
     double end = now() + 2;  // give apps a moment to save and exit
@@ -1836,7 +1962,7 @@ class Cabin {
     SDL_GetDisplayBounds(SDL_GetDisplayForWindow(win), &at);
     std::ostringstream o;
     o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " pile=" << table.piled()
-      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " left=" << table.on(-1) + 1 << " right=" << table.on(1) + 1 << " keys=" << table.at << " at=" << at.x << "," << at.y << " title=" << i.title;
+      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " left=" << table.on(-1) + 1 << " right=" << table.on(1) + 1 << " keys=" << table.at << " at=" << at.x << "," << at.y << " music=" << music.state() << " title=" << i.title;
     return o.str();
   }
   void runScript() {

@@ -20,8 +20,8 @@ const char* kQuadVS = R"(#version 300 es
 uniform vec4 rect; out vec2 uv;
 void main(){uv=vec2(gl_VertexID&1,(gl_VertexID>>1)&1);gl_Position=vec4(rect.xy+rect.zw*uv,0,1);})";
 const char* kQuadFS = R"(#version 300 es
-precision mediump float; in vec2 uv; uniform sampler2D t; uniform float mul; out vec4 o;
-void main(){o=texture(t,uv)*mul;})";
+precision mediump float; in vec2 uv; uniform sampler2D t; uniform float mul; uniform vec2 turn; out vec4 o;
+void main(){vec2 q=uv-.5;o=texture(t,vec2(q.x*turn.x+q.y*turn.y,q.y*turn.x-q.x*turn.y)+.5)*mul;})";
 
 GLuint link(const char* vs, const char* fs, std::string* err) {
   GLuint p = glCreateProgram();
@@ -160,7 +160,7 @@ bool Aabb::hit(V3 o, V3 d, float* t) const {
 
 bool Renderer::init(std::string* err) {
   if (!(prog_ = link(kQuadVS, kQuadFS, err))) return false;
-  uRect_ = glGetUniformLocation(prog_, "rect"), uMul_ = glGetUniformLocation(prog_, "mul");
+  uRect_ = glGetUniformLocation(prog_, "rect"), uMul_ = glGetUniformLocation(prog_, "mul"), uTurn_ = glGetUniformLocation(prog_, "turn");
   glGenVertexArrays(1, &vao_);
   return true;
 }
@@ -176,9 +176,9 @@ void Renderer::overlay(int w, int h) {
   w_ = w, h_ = h;
 }
 
-void Renderer::sprite(GLuint tex, float x, float y, float w, float h, float a) {
+void Renderer::sprite(GLuint tex, float x, float y, float w, float h, float a, float turn) {
   glUniform4f(uRect_, x / float(w_) * 2 - 1, 1 - y / float(h_) * 2, w / float(w_) * 2, -h / float(h_) * 2);
-  glUniform1f(uMul_, a);
+  glUniform1f(uMul_, a), glUniform2f(uTurn_, std::cos(turn), std::sin(turn));
   glBindTexture(GL_TEXTURE_2D, tex);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }

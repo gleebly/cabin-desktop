@@ -2006,6 +2006,19 @@ bool Compositor::init(int w, int h, int refresh, const std::string& keymap, Comp
   return true;
 }
 
+bool Compositor::paste(int fd) {
+  if (DataSource* s = p->selection)
+    for (const char* m : {"text/plain;charset=utf-8", "UTF8_STRING", "text/plain"})
+      if (std::find(s->mimes.begin(), s->mimes.end(), m) != s->mimes.end()) {
+        if (s == &p->xSelection) { p->xwm.requestClipboard(m, fd); return true; }
+        wl_data_source_send_send(s->res, m, fd);
+        ::close(fd);
+        return true;
+      }
+  ::close(fd);
+  return false;
+}
+
 const std::string& Compositor::socketName() const { return p->socket; }
 std::string Compositor::x11Display() const { return p->xOk ? p->xwm.display() : ""; }
 const std::string& Compositor::x11Auth() const { return p->xwm.authFile(); }

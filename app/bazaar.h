@@ -11,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "render.h"
+#include "panel.h"
 
 namespace cabin {
 
@@ -44,7 +44,6 @@ class Bazaar {
   enum class View { Popular, Installed, Updates, Search };
   enum class Step { Browse, Confirm, Done };
   enum class Do { Install, Remove, Update };
-  struct Query { pid_t pid = 0; int fd = -1; std::string out; };
   struct Job {
     pid_t pid = 0;
     int fd = -1;
@@ -56,12 +55,8 @@ class Bazaar {
     int asked = 0;    // times the password was asked for
     bool asking = false, ok = false, cancelled = false;
   };
-  struct Spot { double x, y, w, h; std::function<void()> act; int row = -1; };
 
   void show(View v);
-  void ask(Query& q, const std::vector<std::string>& args);
-  void drop(Query& q);
-  bool read(Query& q);  // true once, when the answer is complete
   void choose(int i);
   void edited();
   void primary();

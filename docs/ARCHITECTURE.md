@@ -93,6 +93,22 @@ panel recognises the question and passes on what you type, then wipes it. Cabin
 itself never runs as root. The work survives closing the panel, and logging out
 waits until it is done.
 
+## The record player
+
+`music.cpp` draws the panel (what it shares with the Bazaar is in `panel.cpp`) and keeps the
+records, a link and its songs each, in `~/.config/cabin/records`. `scripts/music.sh` asks
+yt-dlp what is behind a link or a search and fetches covers into `~/.cache/cabin/covers`.
+
+mpv makes the sound: one process without a window, steered with JSON messages over a socket
+it inherits. When Cabin goes, the socket closes and mpv quits. Cabin decides what comes next
+and hands mpv one song at a time. Finding a song on YouTube takes about four seconds, and
+YouTube refuses the address for a few more, so the next song is looked up while one plays;
+then it starts within a second. If such an address has gone stale, mpv gets the plain link.
+
+Copied text reaches Cabin through `Compositor::paste`, which asks the app that owns the
+clipboard, as any other app would. Cabin reads it when you press `Ctrl+V` in a panel, and
+when the record player is opened, to offer a YouTube link. Anything else is dropped.
+
 ## Data flow
 
 ```

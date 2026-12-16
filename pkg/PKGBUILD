@@ -8,7 +8,8 @@ url="https://github.com/gleebly/cabin-desktop"
 license=(unknown)
 depends=(wayland libxkbcommon libepoxy libglvnd mesa sdl3 pango cairo glib2 gdk-pixbuf2 libpng libjxl librsvg
          libxcb xcb-util-wm systemd-libs xorg-xwayland kwin polkit-kde-agent wireplumber
-         xdg-desktop-portal-gtk alacritty pacman-contrib archlinux-appstream-data)
+         xdg-desktop-portal-gtk alacritty pacman-contrib archlinux-appstream-data
+         mpv yt-dlp)
 makedepends=(git pkgconf)
 optdepends=('networkmanager: network settings on the workbench'
             'btop: system monitor on the workbench'

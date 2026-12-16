@@ -18,7 +18,7 @@ class Renderer {
  public:
   bool init(std::string* err);
   void overlay(int w, int h);  // following sprites draw in pixels, no depth
-  void sprite(GLuint tex, float x, float y, float w, float h, float alpha = 1);
+  void sprite(GLuint tex, float x, float y, float w, float h, float alpha = 1, float turn = 0);  // turn: around its middle, clockwise
   void blitFit(GLuint tex, int texW, int texH, int w, int h);  // letterboxed, no 3D
 
   struct Tex { GLuint id = 0; int w = 0, h = 0; };
@@ -35,7 +35,7 @@ class Renderer {
 
  private:
   GLuint prog_ = 0, vao_ = 0;
-  GLint uRect_, uMul_;
+  GLint uRect_, uMul_, uTurn_;
   int w_ = 1, h_ = 1;
   Tex card_;
   std::string cardKey_;

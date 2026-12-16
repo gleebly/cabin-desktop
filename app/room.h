@@ -26,6 +26,12 @@ V3 leafAt(float slid);
 Solid leafSolid(float slid);
 void patioLeaf(Mesh& m, V3 middle);
 
+// The record player on the cabinet in the front wall, and the ledges for records above it.
+constexpr V3 kPlatter{1.21f, .627f, kZ1 - .25f};
+constexpr int kRecords = 10;
+constexpr float kSleeve = .30f;
+V3 recordAt(int i);  // middle of a sleeve
+
 struct Lamp {
   V3 pos, dir, color;  // linear, at one metre
   float spread;        // half angle in radians

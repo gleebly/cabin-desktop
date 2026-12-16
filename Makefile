@@ -31,7 +31,7 @@ $(B)/compositor.o $(B)/xwm.o: $(B)/%.o: core/%.cpp $(PH)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
 $(B)/%.o: app/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
-$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/desktop.o $(B)/hostkeys.o $(B)/monitors.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/bazaar.o $(CORE)
+$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/desktop.o $(B)/hostkeys.o $(B)/monitors.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/panel.o $(B)/bazaar.o $(B)/music.o $(CORE)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 $(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/*.h | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp -o $@
@@ -53,6 +53,7 @@ e2e: $(B)/cabin $(B)/testclient $(B)/fakeservices $(B)/fakemouse
 	scripts/e2e-mouse.sh
 	scripts/e2e-monitors.sh
 	scripts/e2e-desktop.sh
+	scripts/e2e-music.sh
 clean:
 	rm -rf $(B)
 
@@ -63,6 +64,7 @@ LIB = $(DESTDIR)$(PREFIX)/lib/cabin
 install: $(B)/cabin
 	install -Dm755 $(B)/cabin $(LIB)/bin/cabin
 	install -Dm755 scripts/bazaar.sh $(LIB)/scripts/bazaar.sh
+	install -Dm755 scripts/music.sh $(LIB)/scripts/music.sh
 	install -Dm755 session/cabin-session $(DESTDIR)$(PREFIX)/bin/cabin-session
 	install -Dm644 session/cabin-session.target $(DESTDIR)$(PREFIX)/lib/systemd/user/cabin-session.target
 	install -d $(DESTDIR)/usr/share/wayland-sessions
@@ -70,7 +72,7 @@ install: $(B)/cabin
 	chmod 644 $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop
 	install -Dm644 session/cabin-portals.conf $(DESTDIR)/usr/share/xdg-desktop-portal/cabin-portals.conf
 uninstall:
-	rm -f $(LIB)/bin/cabin $(LIB)/scripts/bazaar.sh $(DESTDIR)$(PREFIX)/bin/cabin-session \
+	rm -f $(LIB)/bin/cabin $(LIB)/scripts/bazaar.sh $(LIB)/scripts/music.sh $(DESTDIR)$(PREFIX)/bin/cabin-session \
 	  $(DESTDIR)$(PREFIX)/lib/systemd/user/cabin-session.target $(DESTDIR)/usr/share/wayland-sessions/cabin.desktop \
 	  $(DESTDIR)/usr/share/xdg-desktop-portal/cabin-portals.conf
 	-rmdir $(LIB)/bin $(LIB)/scripts $(LIB)

@@ -78,6 +78,9 @@ class Compositor {
   void pointerButton(uint32_t evdevButton, bool down, uint32_t ms);
   void pointerAxis(double dx, double dy, uint32_t ms);  // wheel clicks, +y = down
   void key(uint32_t evdevKey, bool down, uint32_t ms);
+  // For the desktop itself: the app that copied last writes its text into fd, which is
+  // closed afterwards. False if nothing copied is text; fd is closed then too.
+  bool paste(int fd);
 
   struct Impl;  // defined in compositor.cpp
 

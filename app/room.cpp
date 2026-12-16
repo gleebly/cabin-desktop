@@ -481,8 +481,7 @@ void frontWall(Mesh& m) {  // pictures, coats and a side table between the door 
   auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kPaint, float r = .004f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
   float z = kZ1;
   struct Pic { float x, y, w, h; V3 sky, far, near, sun; };
-  for (auto& p : {Pic{.3f, 1.62f, .95f, .68f, {.95f, .80f, .62f}, {.62f, .52f, .56f}, {.28f, .35f, .38f}, {.95f, .52f, .30f}}, Pic{1.28f, 1.72f, .48f, .62f, {.74f, .84f, .84f}, {.45f, .62f, .60f}, {.22f, .40f, .36f}, {.97f, .93f, .82f}},
-                  Pic{-.68f, 1.72f, .48f, .62f, {.93f, .88f, .78f}, {.80f, .58f, .42f}, {.52f, .33f, .25f}, {.85f, .36f, .24f}}}) {
+  for (auto& p : {Pic{.3f, 1.62f, .95f, .68f, {.95f, .80f, .62f}, {.62f, .52f, .56f}, {.28f, .35f, .38f}, {.95f, .52f, .30f}}, Pic{-.68f, 1.72f, .48f, .62f, {.93f, .88f, .78f}, {.80f, .58f, .42f}, {.52f, .33f, .25f}, {.85f, .36f, .24f}}}) {
     b(p.x, p.y, z - .015f, p.w, p.h, .03f, kDark * .8f, kWood, .006f), b(p.x, p.y, z - .031f, p.w - .05f, p.h - .05f, .004f, {.96f, .95f, .92f}, kPaint, 0);
     float w = p.w - .16f, h = p.h - .16f;
     b(p.x, p.y, z - .034f, w, h, .004f, p.sky, kPaint, 0);
@@ -499,8 +498,13 @@ void frontWall(Mesh& m) {  // pictures, coats and a side table between the door 
   b(1.55f, .50f, z - .25f, 1.72f, .04f, .42f, kOak, kWood, .01f), b(1.55f, .14f, z - .25f, 1.6f, .03f, .36f, kOak, kWood), b(1.55f, .3f, z - .06f, 1.6f, .34f, .02f, kDark, kWood);
   Dice d{9};
   for (int k = 0; k < 44; ++k) b(.82f + float(k) * .033f, .29f, z - .24f, d(.008f, .02f), .28f, .28f, {d(.25f, .85f), d(.25f, .7f), d(.2f, .65f)}, kCard, 0);
-  b(1.25f, .565f, z - .25f, .46f, .09f, .36f, {.50f, .33f, .22f}, kWood, .01f), m.lathe({1.21f, .61f, z - .25f}, {{.15f, 0}, {.15f, .012f}, {0, .013f}}, {.07f, .07f, .08f}, kGloss, 40), m.lathe({1.21f, .61f, z - .25f}, {{.05f, .0135f}, {0, .014f}}, {.80f, .42f, .25f}, kPaint, 24);
-  m.tube({1.42f, .64f, z - .12f}, {1.30f, .635f, z - .27f}, .005f, .004f, kSteel, kSatin, 6), m.ball({1.42f, .63f, z - .12f}, {.02f, .025f, .02f}, kSteel, kSatin, 12);
+  b(1.25f, .565f, z - .25f, .46f, .09f, .36f, {.50f, .33f, .22f}, kWood, .01f), m.lathe({1.21f, .61f, z - .25f}, {{.15f, 0}, {.15f, .012f}, {0, .013f}}, {.07f, .07f, .08f}, kGloss, 40);
+  m.lathe({1.42f, .60f, z - .12f}, {{.028f, 0}, {.028f, .02f}, {.016f, .024f}, {.016f, .045f}, {0, .046f}}, kSteel, kSatin, 20);  // the arm turns on this, see arrange()
+  for (float x : {1.09f, 1.13f}) m.lathe({x, .61f, z - .10f}, {{.011f, 0}, {.010f, .012f}, {0, .013f}}, kSteel, kSatin, 14);
+  for (int row : {0, 5}) {  // ledges for records
+    V3 l = recordAt(row + 2) - V3{.025f, kSleeve / 2 + .012f, 0};
+    b(l.x, l.y, z - .045f, 1.92f, .022f, .09f, kOak, kWood, .004f), b(l.x, l.y + .016f, z - .084f, 1.92f, .030f, .012f, kOak, kWood, .003f);
+  }
   // Lamp with a paper shade
   V3 l = lamps()[4].pos;
   m.lathe({l.x, .52f, l.z}, {{.07f, 0}, {.07f, .02f}, {.035f, .05f}, {.05f, .12f}, {.02f, .22f}, {.012f, .30f}}, {.40f, .50f, .48f}, kGloss, 24), m.lathe({l.x, l.y - .02f, l.z}, {{.17f, 0}, {.11f, .22f}}, {.98f, .80f, .56f}, kGlow, 28);
@@ -532,6 +536,8 @@ float floorAt(float x, float z) {
   float in = std::min({x + 2.8f, 2.8f - x, z + 1.9f, 2.1f - z});
   return in < 0 ? 0 : in < .35f ? -.18f : -.36f;
 }
+
+V3 recordAt(int i) { return {2.74f - float(i % 5) * .37f, i < 5 ? 1.75f : 1.34f, kZ1 - .035f}; }
 
 const Lamp* lamps() {
   static const V3 warm{1, .78f, .54f};
