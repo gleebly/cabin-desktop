@@ -296,7 +296,7 @@ in vec2 uv; layout(location=0) out vec4 o;
 vec3 at(vec2 u){ivec2 t=clamp(ivec2(u*misc.zw),ivec2(0),ivec2(misc.zw)-1); float z=texelFetch(dep,t,0).r*2.-1.; z=2.*90.*.03/(90.+.03-z*(90.-.03));
   vec2 q=(vec2(t)+.5)/misc.zw*2.-1.;return (fwd.xyz+right.xyz*q.x+up.xyz*q.y)*z;}
 void main(){
-  vec2 px=2./misc.zw; vec3 p=at(uv); float z=dot(p,fwd.xyz);
+  vec2 px=2./misc.zw; vec3 p=at(uv); float z=dot(p,normalize(cross(up.xyz,right.xyz)));  // fwd points at the centre of the picture, not always straight ahead
   vec3 a=at(uv+vec2(px.x,0))-p,b=p-at(uv-vec2(px.x,0)),c=at(uv+vec2(0,px.y))-p,d=p-at(uv-vec2(0,px.y));
   vec3 n=normalize(cross(dot(a,a)<dot(b,b)?a:b,dot(c,c)<dot(d,d)?c:d));
   ivec2 ip=ivec2(gl_FragCoord.xy)&3; float r0=(float((ip.x*5+ip.y*11+ip.x*ip.y*3)&15)+.5)/16.;
@@ -374,16 +374,17 @@ void main(){vec2 p=1./vec2(textureSize(t,0));vec3 s=texture(t,uv).rgb*4.;
 
 inline const char* kPostFS = R"(
 uniform sampler2D t; layout(binding=7) uniform sampler2D half_; layout(binding=1) uniform sampler2D glow;
+uniform vec4 part,whole;  // of the picture that this monitor shows, and how that sits in the view of all monitors
 in vec2 uv; layout(location=0) out vec4 o;
 vec3 film(vec3 c){  // Khronos PBR Neutral: true colours, only highlights are compressed
   float x=min(c.r,min(c.g,c.b)),off=x<.08?x-6.25*x*x:.04; c-=off; float p=max(c.r,max(c.g,c.b)); const float S=.76; if(p<S) return c;
   float d=1.-S,q=1.-d*d/(p+d-S); c*=q/p; float g=1.-1./(.15*(p-q)+1.); return mix(c,vec3(q),g);
 }
 void main(){
-  vec4 c=textureLod(t,uv,0.); vec3 x=c.rgb;
-  if(misc.y<.5){vec2 a=texture(half_,uv).rg; float lum=dot(x,vec3(.3,.6,.1))*sky.w; x*=mix(a.r,1.,clamp(lum*.35,0.,.6)); x+=sunCol.rgb*a.g*.0055;}
-  x=x*sky.w*mix(vec3(.90,1.,1.24),vec3(.93,1.,1.16),sky.x)+texture(glow,uv).rgb*.085;  // white balance between lamps and daylight
-  vec2 q=uv-.5; x*=1.-dot(q,q)*.38;
+  vec2 at=part.xy+uv*part.zw; vec4 c=textureLod(t,at,0.); vec3 x=c.rgb;
+  if(misc.y<.5){vec2 a=texture(half_,at).rg; float lum=dot(x,vec3(.3,.6,.1))*sky.w; x*=mix(a.r,1.,clamp(lum*.35,0.,.6)); x+=sunCol.rgb*a.g*.0055;}
+  x=x*sky.w*mix(vec3(.90,1.,1.24),vec3(.93,1.,1.16),sky.x)+texture(glow,at).rgb*.085;  // white balance between lamps and daylight
+  vec2 q=whole.xy+uv*whole.zw-.5; x*=1.-dot(q,q)*.38;
   x=pow(film(x),vec3(1./2.2));
   x+=(h2(gl_FragCoord.xy)-.5)/255.;
   o=vec4(mix(c.rgb,x,c.a),1);

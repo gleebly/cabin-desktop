@@ -197,10 +197,12 @@ Outside the screen the pointer leaves the app.
 Cabin has a window on the primary monitor and one on each monitor beside it. All three
 share one GL context and one scene.
 
-- **The room** is drawn once per monitor from the same eyes, turned by half the width of
-  both views, so edges meet, also when looking up. Light and shadows are worked out once
-  per frame. With monitors to the side each view is narrower (0.8 instead of 1.1 radians
-  high), as the others show the rest.
+- **The room** is one picture from one camera, as large as all monitors that show the room
+  together (off-axis projection, `Scene::View`), and each monitor shows its part of it
+  (`Scene::show`). So lines run straight across the edges at any angle. Where a monitor sits
+  comes from the arrangement in the system's settings. With monitors to the side the view
+  is lower (0.7 instead of 1.1 radians high): a flat picture that wide would otherwise be
+  stretched a lot at its ends.
 - **Apps** belong to a slot as always; `SlotTable` also knows which slot is on which
   screen and which screen has the keyboard. A side with no app shows the room.
 - **Pointer and keyboard are separate**: hovering and scrolling work in any app on

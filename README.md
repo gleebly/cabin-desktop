@@ -16,7 +16,7 @@ follows the clock: sun through the patio doors by day, lamps and stars at night.
 With more than one monitor the room goes on to the left and right, and any app can have
 a side monitor to itself:
 
-![Three monitors, with an editor on the right one](docs/img/monitors.png)
+![Three monitors, with an editor on the left one](docs/img/monitors.png)
 
 ## Install
 

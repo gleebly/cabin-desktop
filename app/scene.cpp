@@ -47,11 +47,12 @@ void mul(const float* a, const float* b, float* o) {
   for (int c = 0; c < 4; ++c)
     for (int r = 0; r < 4; ++r) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
 }
-void lookAlong(V3 p, V3 f, float* o) {
-  V3 r = unit(cross(f, std::fabs(f.y) > .95f ? V3{0, 0, -1} : V3{0, 1, 0})), u = cross(r, f);
+void lookAlong(V3 p, V3 f, V3 r, float* o) {  // r: what is to the right
+  V3 u = cross(r, f);
   float m[16] = {r.x, u.x, -f.x, 0, r.y, u.y, -f.y, 0, r.z, u.z, -f.z, 0, -dot(r, p), -dot(u, p), dot(f, p), 1};
   std::copy(m, m + 16, o);
 }
+void lookAlong(V3 p, V3 f, float* o) { lookAlong(p, f, unit(cross(f, std::fabs(f.y) > .95f ? V3{0, 0, -1} : V3{0, 1, 0})), o); }
 void perspective(float fx, float fy, float n, float f, float* o) {
   float m[16] = {fx, 0, 0, 0, 0, fy, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0};
   std::copy(m, m + 16, o);
@@ -109,6 +110,7 @@ bool Scene::init(const Mesh& room, std::string* err) {
   uBounce_[0] = glGetUniformLocation(bounce_, "count"), uBounce_[1] = glGetUniformLocation(bounce_, "round_"), uBounce_[2] = glGetUniformLocation(bounce_, "keep");
   uSoftStep_ = glGetUniformLocation(soft_, "step_"), uBlurStep_ = glGetUniformLocation(blur_, "step_");
   uDown_[0] = glGetUniformLocation(down_, "first"), uUp_ = glGetUniformLocation(up_, "k");
+  uPart_ = glGetUniformLocation(post_, "part"), uWhole_ = glGetUniformLocation(post_, "whole");
   glGenVertexArrays(1, &empty_);
   upload(room_, room, GL_STATIC_DRAW);
 
@@ -158,7 +160,7 @@ void Scene::setMoving(const Mesh& m, bool shape) {
 
 void Scene::resize(int w, int h) {
   Target& t = *t_;
-  int want = simple ? 0 : w * h > 5'000'000 ? 2 : 4;
+  int want = simple ? 0 : h > 1500 ? 2 : 4;
   if (w == t.w && h == t.h) return;
   t.w = w, t.h = h, t.samples = want;
   glDeleteFramebuffers(1, &t.msFbo), glDeleteFramebuffers(1, &t.fbo), glDeleteFramebuffers(2, t.halfFbo), glDeleteFramebuffers(2, t.mirFbo), glDeleteFramebuffers(kGlowLevels, t.glowFbo);
@@ -250,24 +252,18 @@ void Scene::bounce(int rounds) {
 }
 
 void Scene::begin(const View& v) {
-  t_ = &targets_[v.screen];
+  t_ = &targets_[v.wide];
   Target& t = *t_;
   resize(v.w, v.h);
   const Camera& c = v.cam;
-  float fy = 1 / std::tan(v.fov / 2), a = float(v.w) / float(v.h), view[16], proj[16];
+  float view[16], proj[16], rw = (v.right - v.left) / 2, uh = (v.top - v.bottom) / 2, rc = (v.right + v.left) / 2, uc = (v.top + v.bottom) / 2;
   V3 f = c.forward();
-  lookAlong(c.pos, f, view);
-  if (v.turn) {  // about the eyes' own upright axis, so the picture runs on across the edge when looking up or down
-    float s = std::sin(v.turn), k = std::cos(v.turn);
-    for (int i = 0; i < 4; ++i) {
-      float x = view[i * 4], z = view[i * 4 + 2];
-      view[i * 4] = x * k + z * s, view[i * 4 + 2] = z * k - x * s;
-    }
-    f = V3{view[2], view[6], view[10]} * -1;
-  }
-  perspective(fy / a, fy, kNear, kFar, proj);
+  lookAlong(c.pos, f, {std::cos(c.yaw), 0, std::sin(c.yaw)}, view);  // from the turn alone, so the picture holds still when looking straight up or down
+  perspective(1 / rw, 1 / uh, kNear, kFar, proj);
+  proj[8] = rc / rw, proj[9] = uc / uh;
   mul(proj, view, f_.vp);
-  set(f_.eye, c.pos), set(f_.right, V3{view[0], view[4], view[8]} * (a / fy)), set(f_.up, V3{view[1], view[5], view[9]} * (1 / fy)), set(f_.fwd, f);
+  V3 r{view[0], view[4], view[8]}, u{view[1], view[5], view[9]};
+  set(f_.eye, c.pos), set(f_.right, r * rw), set(f_.up, u * uh), set(f_.fwd, f + r * rc + u * uc);
   std::copy(t.was, t.was + 16, f_.was);
   f_.misc[0] = v.seconds, f_.misc[1] = simple, f_.misc[2] = float(v.w), f_.misc[3] = float(v.h);
   set(f_.tv, kTv), f_.tvSize[0] = kTvW / 2, f_.tvSize[1] = kTvH / 2;
@@ -356,8 +352,19 @@ void Scene::end() {
   glUseProgram(up_), glEnable(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE);
   for (int i = kGlowLevels - 1; i > 0; --i) glUniform1f(uUp_, .85f), bind(GL_TEXTURE0, t.glow[i]), pass(0, t.glowFbo[i - 1], gw(i - 1), gh(i - 1));
   glDisable(GL_BLEND);
+  glActiveTexture(GL_TEXTURE0);
+}
+
+void Scene::show(bool wide, int x, int y, int pw, int ph, int w, int h, const float whole[4]) {
+  Target& t = targets_[wide];
+  glDisable(GL_BLEND), glDisable(GL_DEPTH_TEST);
+  glBindVertexArray(empty_);
+  auto bind = [](GLenum unit, GLuint tex) { glActiveTexture(unit), glBindTexture(GL_TEXTURE_2D, tex); };
   bind(GL_TEXTURE7, t.half[0]), bind(GL_TEXTURE1, t.glow[0]), bind(GL_TEXTURE0, t.color);
-  pass(post_, 0, t.w, t.h);
+  glUseProgram(post_);
+  glUniform4f(uPart_, float(x) / float(t.w), float(y) / float(t.h), float(pw) / float(t.w), float(ph) / float(t.h));
+  glUniform4fv(uWhole_, 1, whole);
+  pass(0, 0, w, h);
   glActiveTexture(GL_TEXTURE0);
 }
 

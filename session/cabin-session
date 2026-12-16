@@ -25,6 +25,7 @@ if [ -z "${CABIN_INNER:-}" ]; then
   # Cabin has a window on each monitor and may pass the keyboard between them.
   from=${XDG_CONFIG_HOME:-$HOME/.config}
   conf=$XDG_RUNTIME_DIR/cabin-kwin
+  [ -n "${CABIN_PRIVATE_BUS:-}" ] && conf=$state/kwin  # a test must not touch the settings of a session in use
   mkdir -p "$conf"
   for f in kxkbrc kcminputrc kwinoutputconfig.json kscreenlockerrc kdeglobals; do
     [ -f "$from/$f" ] && cp "$from/$f" "$conf/"

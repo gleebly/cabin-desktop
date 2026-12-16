@@ -21,19 +21,22 @@ class Scene {
   struct View {
     Camera cam;
     int w, h;
-    float fov;
+    float left, right, bottom, top;  // edges of the picture one metre ahead
     GLuint tv;
     float hour;     // 0 to 24, decides sun and sky
     float seconds;  // for clouds and leaves
-    int screen = 0;   // 0 to 2; each keeps its own picture for reflections
-    float turn = 0;   // monitors to the side: same eyes, rotated by this much to the right
+    bool wide = false;  // the picture for all monitors, kept apart from the one for the middle monitor only
     bool first = true;  // the first view of this frame also brings light and shadows up to date
   };
   void begin(const View& v);
   enum Look { Lit, Glow, Screen };
   // right/up are half extents; texture row 0 is the top edge.
   void picture(GLuint tex, V3 center, V3 right, V3 up, Look look, V3 gain = {1, 1, 1});  // gain tints; for Glow it is the brightness on screen
-  void end();  // into the default framebuffer
+  void end();
+  // Puts a part of a finished picture on the current window, w x h pixels in size. x and y
+  // are from the picture's lower left corner; whole is where this window sits among all
+  // monitors (x, y, width, height from 0 to 1), for the darkening towards the outer corners.
+  void show(bool wide, int x, int y, int partW, int partH, int w, int h, const float whole[4]);
 
   static V3 sunDirection(float hour);
 
@@ -54,17 +57,17 @@ class Scene {
   bool dirty_ = true;
   float litHour_ = -99;
   static constexpr int kGlowLevels = 6;
-  struct Target {  // what one monitor is drawn into
+  struct Target {  // what a picture is drawn into
     int w = 0, h = 0, samples = 0, levels = 1;
     GLuint msFbo = 0, msColor = 0, msDepth = 0, fbo = 0, color = 0, depth = 0;
     GLuint half[2] = {}, halfFbo[2] = {}, glow[kGlowLevels] = {}, glowFbo[kGlowLevels] = {}, mir[2] = {}, mirFbo[2] = {};
     float was[16] = {};  // vp of its last frame, all zero if there is none
-  } targets_[3];
+  } targets_[2];
   Target* t_ = targets_;
   GLuint mirror_ = 0, soft_ = 0;
   GLint uSoftStep_ = 0;
   V3 fire_;  // its light without the flicker
-  GLint uPic_[6], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_;
+  GLint uPic_[6], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_, uPart_, uWhole_;
 
   struct alignas(16) Frame {  // std140, mirrored in the shaders
     float vp[16], sunM[16], lampM[kLamps][16];
