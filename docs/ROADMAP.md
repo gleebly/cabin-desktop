@@ -11,7 +11,8 @@
 | Drag and drop, middle-click paste | Done between Wayland apps, not to or from X11 apps. Dragging tested inside Firefox only |
 | Programs that start with the session | Wired up through systemd, not yet run in a real login |
 | Video holds off the lock screen | Written, not tested |
-| Bazaar | Install and remove tested with a stand-in pacman, not yet with a real package |
+| Bazaar panel | Search, details and updates work with the real package lists. Install and remove tested with a stand-in pacman, not yet with a real package |
+| Sitting on the couch | Done |
 
 ## Next: living in it
 
@@ -25,9 +26,7 @@
 ## Later: the room
 
 1. Animate cases from shelf to table, and the shopkeeper.
-2. Shopkeeper with package cards in place of the terminal, with libalpm for reading
-   and a polkit helper for installs. The desktop itself never runs as root.
-3. Live terminals on the workbench monitors, which show load and system facts today.
+2. Live terminals on the workbench monitors, which show load and system facts today.
 
 ## Differences from the floor plan image
 

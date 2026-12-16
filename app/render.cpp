@@ -1,5 +1,6 @@
 #include "render.h"
 
+#include <jxl/decode.h>
 #include <librsvg/rsvg.h>
 #include <pango/pangocairo.h>
 #include <png.h>
@@ -7,6 +8,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <vector>
 
 namespace cabin {
@@ -43,6 +47,39 @@ GLuint link(const char* vs, const char* fs, std::string* err) {
   return ok ? p : 0;
 }
 
+}  // namespace
+
+// JPEG XL to cairo's premultiplied pixels; empty if it cannot be read.
+static std::vector<uint32_t> readJxl(const std::string& path, int* w, int* h) {
+  std::ifstream f(path, std::ios::binary);
+  std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), {}), out;
+  std::unique_ptr<JxlDecoder, decltype(&JxlDecoderDestroy)> d(JxlDecoderCreate(nullptr), JxlDecoderDestroy);
+  JxlDecoderSubscribeEvents(d.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE);
+  JxlDecoderSetInput(d.get(), in.data(), in.size()), JxlDecoderCloseInput(d.get());
+  const JxlPixelFormat fmt{4, JXL_TYPE_UINT8, JXL_NATIVE_ENDIAN, 0};
+  for (;;) {
+    JxlDecoderStatus st = JxlDecoderProcessInput(d.get());
+    if (st == JXL_DEC_BASIC_INFO) {
+      JxlBasicInfo i;
+      if (JxlDecoderGetBasicInfo(d.get(), &i) != JXL_DEC_SUCCESS || !i.xsize || !i.ysize || i.xsize > 1024 || i.ysize > 1024) return {};
+      *w = int(i.xsize), *h = int(i.ysize);
+    } else if (st == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
+      out.resize(size_t(*w) * size_t(*h) * 4);
+      if (JxlDecoderSetImageOutBuffer(d.get(), &fmt, out.data(), out.size()) != JXL_DEC_SUCCESS) return {};
+    } else if (st == JXL_DEC_FULL_IMAGE) {
+      break;
+    } else {
+      return {};
+    }
+  }
+  std::vector<uint32_t> px(out.size() / 4);
+  for (size_t k = 0; k < px.size(); ++k) {
+    uint32_t a = out[k * 4 + 3];
+    px[k] = a << 24 | (out[k * 4] * a / 255) << 16 | (out[k * 4 + 1] * a / 255) << 8 | (out[k * 4 + 2] * a / 255);
+  }
+  return px;
+}
+
 void rounded(cairo_t* c, double x, double y, double w, double h, double r) {
   cairo_new_sub_path(c);
   cairo_arc(c, x + w - r, y + r, r, -M_PI / 2, 0);
@@ -60,7 +97,7 @@ void glassPanel(cairo_t* c, double w, double h, double r) {
   cairo_set_source_rgba(c, 1, .85, .65, .22), cairo_set_line_width(c, 1), cairo_stroke(c);
 }
 
-PangoLayout* layoutFor(cairo_t* c, const std::string& s, int px, bool bold = true) {
+PangoLayout* layoutFor(cairo_t* c, const std::string& s, int px, bool bold) {
   PangoLayout* l = pango_cairo_create_layout(c);
   PangoFontDescription* d = pango_font_description_from_string(bold ? "Sans Bold" : "Sans Medium");
   pango_font_description_set_absolute_size(d, px * PANGO_SCALE);
@@ -85,6 +122,18 @@ bool drawIcon(cairo_t* c, const std::string& path, double x, double y, double si
       ok = true;
     }
     cairo_surface_destroy(s);
+  } else if (path.ends_with(".jxl")) {  // the software catalogue's icons
+    int w = 0, h = 0;
+    std::vector<uint32_t> px = readJxl(path, &w, &h);
+    if (!px.empty()) {
+      cairo_surface_t* s = cairo_image_surface_create_for_data(reinterpret_cast<unsigned char*>(px.data()), CAIRO_FORMAT_ARGB32, w, h, w * 4);
+      double k = size / std::max(w, h);
+      cairo_translate(c, x + (size - w * k) / 2, y + (size - h * k) / 2);
+      cairo_scale(c, k, k);
+      cairo_set_source_surface(c, s, 0, 0), cairo_paint(c);
+      cairo_surface_destroy(s);
+      ok = true;
+    }
   } else if (RsvgHandle* r = rsvg_handle_new_from_file(path.c_str(), nullptr)) {
     RsvgRectangle box{x, y, size, size};
     ok = rsvg_handle_render_document(r, c, &box, nullptr);
@@ -93,8 +142,6 @@ bool drawIcon(cairo_t* c, const std::string& path, double x, double y, double si
   cairo_restore(c);
   return ok;
 }
-
-}  // namespace
 
 bool Aabb::hit(V3 o, V3 d, float* t) const {
   float t0 = 0, t1 = 1e9f;
@@ -220,6 +267,8 @@ Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
   });
   return cache_[key] = t;
 }
+
+int Renderer::cardRow(float y, float s) const { return y < 71 * s ? -1 : int((y - 71 * s) / (46 * s)); }
 
 Renderer::Tex Renderer::card(const Card& k, float s) {
   std::string key = std::to_string(s) + k.title + '\n' + std::to_string(k.sel) + (k.typing ? "t" : "");

@@ -27,17 +27,23 @@ wait 800
 stand -3.9 2.6 0 0
 $m abs 900 540 abs 910 540 abs 920 540 abs 930 540 abs 1000 540 abs 1100 540 abs 1200 540 &
 wait 900
-yaw 0.4 0.8
-$m abs 1100 540 abs 900 540 abs 700 540 &
+yaw 0.8 1.3
+# Escape must not free the pointer in a login session
+press Escape
+$m abs 1190 540 abs 1100 540 abs 900 540 abs 700 540 &
 wait 600
-yaw -0.7 -0.2
+yaw -1.1 -0.5
 S
-run edge "holding a tablet at the screen edge keeps turning" <<S
+run edge "a tablet resting at the edge, or leaving and coming back elsewhere, does not turn" <<S
 wait 800
 stand -3.9 2.6 0 0
-$m abs 1500 540 abs 1600 540 abs 1700 540 abs 1800 540 abs 1919 540 wait 3000 &
-wait 2200
-yaw 2 6
+$m abs 1500 540 abs 1510 540 abs 1520 540 abs 1530 540 abs 1540 540 abs 1800 540 abs 1919 540 wait 1800 abs 5 540 abs 8 540 wait 1000 &
+wait 800
+yaw 1.2 1.7
+wait 900
+yaw 1.2 1.7
+wait 900
+yaw 1.2 1.7
 S
 run mouse "an ordinary mouse turns further than the screen is wide" <<S
 wait 800
@@ -55,7 +61,7 @@ yaw 0.1 1
 stand -3.9 2.6 0 0
 $m abs 900 540 abs 910 540 abs 920 540 abs 930 540 abs 1000 540 abs 1100 540 abs 1200 540 &
 wait 900
-yaw 0.4 0.8
+yaw 0.8 1.3
 S
 run keys "arrow keys look around with no pointer at all" <<S
 wait 500

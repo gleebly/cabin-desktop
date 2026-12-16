@@ -1,7 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -g
 PKGS = wayland-server xkbcommon epoxy egl xcb xcb-composite xcb-res xcb-icccm xcb-xfixes
-APP_PKGS = sdl3 pangocairo libpng librsvg-2.0 wayland-client libsystemd
+APP_PKGS = sdl3 libjxl pangocairo libpng librsvg-2.0 wayland-client libsystemd
 WARN = -Wall -Wextra -Wno-missing-field-initializers -Wno-maybe-uninitialized
 B = build
 PROTO = xdg-shell linux-dmabuf-v1 viewporter xdg-decoration-unstable-v1 \
@@ -29,7 +29,7 @@ $(B)/compositor.o $(B)/xwm.o: $(B)/%.o: core/%.cpp $(PH)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
 $(B)/%.o: app/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
-$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/desktop.o $(B)/hostkeys.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(CORE)
+$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/desktop.o $(B)/hostkeys.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/bazaar.o $(CORE)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 $(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/*.h | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp -o $@

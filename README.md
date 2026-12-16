@@ -20,13 +20,14 @@ To try it in a window of your current desktop first: `scripts/run.sh`
 
 | Where | Keys |
 |---|---|
-| Walking | `WASD`, mouse or arrow keys to look, `Shift` to run, `E` or click to interact, `Esc` frees the mouse |
+| Walking | `WASD`, mouse or arrow keys to look, `Shift` to run, `E` or click to interact. In a window, `Esc` frees the mouse |
 | Shelf | Scroll to page through a full category |
 | Coffee table | `E` puts that app on the TV, `X` closes it |
 | TV | `E` to use it, `F` to go straight to fullscreen, scroll for volume |
 | Front door | `E` to lock, sleep, log out, restart or shut down |
 | Workbench | `E` for a terminal, system monitor, network or settings |
-| Bazaar | `E` to search, install, update and remove packages |
+| Bazaar | `E` opens the shop: type to search, `Enter` installs or opens, `Del` removes, `Tab` for installed programs and updates, or use the mouse |
+| Couch | `E` to sit down, walk to stand up |
 | TV bench | Background apps show their tray icons here: `E` opens one, `X` shows its menu |
 | Using the TV | `Ctrl+1`-`5` switch app, `Super+F` fullscreen, `Ctrl+Esc` stand up |
 | Anywhere | Tap `Super` and type to find an app, switch to one, or shut down (`/` also works while walking) |

@@ -51,7 +51,7 @@ struct HostKeys::Impl {
     } else if (!has && k->ptr_) {
       zwp_relative_pointer_v1_destroy(k->rel_);
       wl_pointer_destroy(k->ptr_);
-      k->rel_ = nullptr, k->ptr_ = nullptr, k->kind_ = Kind::Unknown, k->moves_ = 0;
+      k->rel_ = nullptr, k->ptr_ = nullptr, k->moves_ = 0;  // most likely the same kind when it returns
     }
   }
   static void keymap(void* d, wl_keyboard*, uint32_t format, int32_t fd, uint32_t size) {

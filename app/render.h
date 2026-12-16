@@ -10,6 +10,7 @@
 #include "vec.h"
 
 typedef struct _cairo cairo_t;
+typedef struct _PangoLayout PangoLayout;
 
 namespace cabin {
 
@@ -25,6 +26,7 @@ class Renderer {
   // A list to choose from. Repainted only when it changes.
   struct Card { std::string title; std::vector<std::string> rows; int sel = -1; bool typing = false; };
   Tex card(const Card& c, float scale);
+  int cardRow(float y, float scale) const;  // which row is at this height, -1 for the title
   // iconPath: SVG or PNG, "" draws a disc. Cached.
   void icon(Tex& t, int px, const std::string& path);                 // SVG or PNG file
   void pixels(Tex& t, int w, int h, const std::vector<uint32_t>& argb);  // straight alpha
@@ -39,6 +41,12 @@ class Renderer {
   std::string cardKey_;
   std::unordered_map<std::string, Tex> cache_;
 };
+
+// Drawing helpers for panels.
+void rounded(cairo_t* c, double x, double y, double w, double h, double r);
+void glassPanel(cairo_t* c, double w, double h, double r);
+PangoLayout* layoutFor(cairo_t* c, const std::string& s, int px, bool bold = true);
+bool drawIcon(cairo_t* c, const std::string& path, double x, double y, double size);  // SVG, PNG or JPEG XL
 
 V3 hashColor(const std::string& s);
 bool savePng(const std::string& path, int w, int h);  // reads the bound framebuffer

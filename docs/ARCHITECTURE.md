@@ -77,6 +77,15 @@ On a Radeon RX 7800 XT a frame takes 1.0 ms of GPU time at 1080p and 4.0 ms at 4
 Software rendering uses a simple mode without bounced light, corner shadows and
 edge smoothing.
 
+## The Bazaar
+
+`bazaar.cpp` draws the panel and `scripts/bazaar.sh` answers its questions with
+pacman, paru and Flatpak, in the background. Installing, removing and updating run
+on a terminal of their own that nobody sees: `sudo` asks for the password there, the
+panel recognises the question and passes on what you type, then wipes it. Cabin
+itself never runs as root. The work survives closing the panel, and logging out
+waits until it is done.
+
 ## Data flow
 
 ```

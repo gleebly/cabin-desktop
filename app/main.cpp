@@ -19,6 +19,7 @@
 #include <set>
 #include <sstream>
 
+#include "bazaar.h"
 #include "compositor.h"
 #include "desktop.h"
 #include "hostkeys.h"
@@ -52,9 +53,9 @@ constexpr uint8_t kHid[232] = {
     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
     29,42,56,125,97,54,100,126};
 
-enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray };
+enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray, Sofa };
 enum class Leave { None, Logout, Restart, Shutdown };
-struct Target { Hit kind = Hit::None; int i = 0; };
+struct Target { Hit kind = Hit::None; int i = 0; float t = 0; };
 
 struct Metrics {
   float cpu = 0, ram = 0, gpu = -1;
@@ -162,7 +163,15 @@ class Cabin {
 
   struct Found { std::string label; int score; std::function<void()> act; };
   struct { bool open = false; std::string query; std::vector<Found> found; int sel = 0; } search;
-  bool appInput() const { return modes.appHasInput() && !search.open && menu.items.empty(); }
+  Bazaar bazaar;
+  Renderer::Tex cardDrawn;  // the search box or menu on screen, and where
+  float cardX = 0, cardY = 0;
+  bool panelOpen() const { return search.open || !menu.items.empty() || bazaar.isOpen(); }  // something wants the keys and the pointer
+  bool appInput() const { return modes.appHasInput() && !panelOpen(); }
+
+  // On the sofa. Moving there and back takes a moment.
+  bool seated = false;
+  struct { V3 from, to; float yaw = 0, pitch = 0, t = 1; } glide;
   std::vector<pid_t> helpers;       // password prompt agent
   std::vector<WindowId> sysWins;    // its windows, shown on the TV above any app
   struct Item { std::string label; std::function<void()> act; };
@@ -224,6 +233,19 @@ class Cabin {
     int refresh = 60000;
     if (auto* m = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(win)); m && m->refresh_rate > 0) refresh = int(m->refresh_rate * 1000);
     CompositorEvents ev;
+    bazaar.script = root + "/scripts/bazaar.sh";
+    bazaar.say = [this](auto& t) { say(t, 8, true); };
+    bazaar.iconOf = [this](auto& n) {
+      for (auto& a : apps)  // ours, if it is installed: "org.kde.ark.desktop" or "Alacritty.desktop"
+        if (std::string d = "." + lower(a.id); d.ends_with("." + lower(n) + ".desktop"))
+          if (auto p = icons.find(a.icon); !p.empty()) return p;
+      return icons.ofPackage(n);
+    };
+    bazaar.start = [this](auto& id) {
+      for (auto& a : apps)
+        if (a.id == id) { launchApp(a), goToTv(); return; }
+      say("It will be on the shelf in a moment");
+    };
     ev.mapped = [this](WindowId id, pid_t pid) { onMapped(id, pid); };
     ev.unmapped = [this](WindowId id) { onUnmapped(id); };
     hostKeys.init(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)));
@@ -442,8 +464,11 @@ class Cabin {
     table.waiting.erase(next);
   }
   void reap() {
-    for (pid_t p; (p = waitpid(-1, nullptr, WNOHANG)) > 0;)
+    int status;
+    for (pid_t p; (p = waitpid(-1, &status, WNOHANG)) > 0;) {
+      bazaar.exited(p, status);
       for (auto& s : table.slots) if (s && s->pid == p) s->exitedAt = now();
+    }
     for (int i = 0; i < SlotTable::kSlots; ++i) {
       auto& s = table.slots[i];
       // Its last window closed: free the slot unless another one opens right away.
@@ -468,18 +493,27 @@ class Cabin {
         break;
       case SDL_EVENT_KEY_DOWN:
       case SDL_EVENT_KEY_UP:
-        if (!e.key.repeat) key(e.key.scancode, e.key.down);  // clients do their own repeat
+        if (!e.key.repeat || search.open || bazaar.isOpen()) key(e.key.scancode, e.key.down);  // clients do their own repeat
         break;
       case SDL_EVENT_MOUSE_MOTION: {
-        float dx = e.motion.xrel, dy = e.motion.yrel;
-        if (SDL_GetWindowRelativeMouseMode(win)) lastAt = {-1, -1};
+        float dx = e.motion.xrel, dy = e.motion.yrel, d = SDL_GetWindowPixelDensity(win);
+        bool locked = SDL_GetWindowRelativeMouseMode(win);
+        if (locked) lastAt = {-1, -1};
         else {
           dx = lastAt.x < 0 ? 0 : e.motion.x - lastAt.x, dy = lastAt.x < 0 ? 0 : e.motion.y - lastAt.y;
           lastAt = {e.motion.x, e.motion.y};
         }
+        if (!dx && !dy) break;  // some compositors repeat the position
+        // Gone and back somewhere else, such as outside a virtual machine's window: that
+        // is like lifting a mouse, and the view stays where it was.
+        bool lifted = !locked && now() - lastMove > .2 && std::hypot(dx * d / float(w), dy * d / float(h)) > .05f;
         lastMove = now();
-        if (modes.mode() == Mode::Walk) {
-          if (captured) turn(dx * kLook, -dy * kLook);
+        if (panelOpen()) {
+          hover(e.motion.x * d, e.motion.y * d);
+        } else if (modes.mode() == Mode::Walk) {
+          if (!captured || lifted) break;
+          if (locked || !hostKeys.positionsOnly()) turn(dx * kLook, -dy * kLook);
+          else steerBy(dx * d / float(w), dy * d / float(h), e.motion.y * d / float(h));
         } else if (appInput()) {
           wl.pointerRelative(dx, dy, ms());
           if (!wl.pointerLocked()) pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
@@ -494,8 +528,16 @@ class Cabin {
       default: break;
     }
   }
-  // A pointer that only has positions stops at the screen edge. Keep turning while it
-  // rests there, but not forever: it may have left for another window or machine.
+  // A pointer that only has positions (a virtual machine's tablet) cannot be held in
+  // place, so the screen itself is the range: from side to side is a bit more than all
+  // the way round, from top to bottom is ceiling to floor.
+  void steerBy(float dx, float dy, float y) {
+    turn(dx * 7, -dy * 2.9f);
+    float level = std::clamp((.5f - y) * 2.9f, -1.45f, 1.45f);  // where this height belongs; get there while moving
+    body.pitch += (level - body.pitch) * std::min(1.f, std::hypot(dx, dy) * 3);
+  }
+  // A game that takes the pointer needs endless movement, so for it a pointer resting at
+  // the edge keeps going. Not forever: it may have left for another window or machine.
   void edgeTurn(float dt) {
     if (!hostKeys.positionsOnly() || lastAt.x < 0 || SDL_GetKeyboardFocus() != win || now() - lastMove > 4) return;
     int ww, wh;
@@ -506,8 +548,7 @@ class Cabin {
     };
     float px = push(lastAt.x, float(ww)), py = push(lastAt.y, float(wh));
     if (!px && !py) return;
-    if (modes.mode() == Mode::Walk) turn(px * 2.2f * dt, -py * 1.2f * dt);
-    else wl.pointerRelative(px * 1000 * dt, py * 550 * dt, ms());
+    wl.pointerRelative(px * 1000 * dt, py * 550 * dt, ms());
   }
   void turn(float dy, float dp) {
     body.yaw += dy;
@@ -528,6 +569,8 @@ class Cabin {
     if (systemKey(sc)) return;
     if (!menu.items.empty()) { menuKey(sc); return; }
     if (search.open) { searchKey(sc); return; }
+    if (bazaar.isOpen()) { bazaar.key(sc, typed(sc)); syncFocus(); return; }
+    if (seated && modes.mode() == Mode::Walk && (sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_W || sc == SDL_SCANCODE_A || sc == SDL_SCANCODE_S || sc == SDL_SCANCODE_D)) { standUp(); return; }
     KeyPress k;
     k.ctrl = held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL];
     k.super = held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI];
@@ -546,7 +589,7 @@ class Cabin {
       case Verdict::World:
         if (k.key == Key::E) interact();
         else if (k.key == Key::Digit && k.ctrl) table.show(k.digit - 1);
-        else if (k.key == Key::Escape && !k.ctrl) captured = !captured;
+        else if (k.key == Key::Escape && !k.ctrl && !session) captured = !captured;  // a login session has nowhere else to go
         else if (kc == SDLK_SLASH) toggleSearch();
         else if (sc == SDL_SCANCODE_X && look.kind == Hit::Tray) tray.openMenu(size_t(look.i));
         else if (sc == SDL_SCANCODE_X && look.kind == Hit::Slot) closeSlot(look.i);
@@ -563,6 +606,7 @@ class Cabin {
   // ---- type to find --------------------------------------------------------------
   void toggleSearch() {
     if (!menu.items.empty()) { menu.items.clear(); return; }
+    bazaar.close();
     search.open = !search.open;
     search.query.clear();
     if (search.open) std::fill(std::begin(held), std::end(held), false), runSearch();
@@ -587,7 +631,7 @@ class Cabin {
     }
     if (!search.query.empty()) {
       for (auto& a : apps) add(a.name, a.name, a.comment, 0, [this, a] { launchApp(a); goToTv(); });
-      add("Bazaar: install \"" + search.query + "\"", search.query, "", -95, [this, q = search.query] { launchInTerminal("Bazaar", {root + "/scripts/bazaar.sh", q}, "", "system-software-install"); goToTv(); });
+      add("Bazaar: install \"" + search.query + "\"", search.query, "", -95, [this, q = search.query] { bazaar.open(q); });
       auto act = [&](const char* n, std::function<void()> fn) { add(n, n, "", -5, std::move(fn)); };
       if (session) {
         act("Lock", [this] { lock(); });
@@ -603,8 +647,16 @@ class Cabin {
   void goToTv() {
     if (modes.mode() == Mode::Walk) modes.press({Key::E}, true);
   }
+  std::string typed(SDL_Scancode sc) const {  // the character a key gives in the current layout
+    if (held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL] || held[SDL_SCANCODE_LALT]) return "";
+    SDL_Keymod m = (held[SDL_SCANCODE_LSHIFT] || held[SDL_SCANCODE_RSHIFT] ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE) | (held[SDL_SCANCODE_RALT] ? SDL_KMOD_MODE : SDL_KMOD_NONE) | (SDL_GetModState() & SDL_KMOD_CAPS);
+    SDL_Keycode kc = SDL_GetKeyFromScancode(sc, m, false);
+    if (kc < 32 || kc == 127 || (kc & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK))) return "";
+    char u[8];
+    *SDL_UCS4ToUTF8(kc, u) = 0;
+    return u;
+  }
   void searchKey(SDL_Scancode sc) {
-    bool shift = held[SDL_SCANCODE_LSHIFT] || held[SDL_SCANCODE_RSHIFT];
     int n = int(search.found.size());
     if (sc == SDL_SCANCODE_ESCAPE) { toggleSearch(); return; }
     if (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
@@ -620,11 +672,9 @@ class Cabin {
       while (!search.query.empty() && (search.query.back() & 0xC0) == 0x80) search.query.pop_back();
       if (!search.query.empty()) search.query.pop_back();
     } else {
-      SDL_Keycode kc = SDL_GetKeyFromScancode(sc, shift ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE, false);
-      if (kc < 32 || kc == 127 || (kc & (SDLK_SCANCODE_MASK | SDLK_EXTENDED_MASK)) || search.query.size() > 60) return;
-      char u[8];
-      *SDL_UCS4ToUTF8(kc, u) = 0;
-      search.query += u;
+      std::string t = typed(sc);
+      if (t.empty() || search.query.size() > 60) return;
+      search.query += t;
     }
     runSearch();
   }
@@ -712,6 +762,10 @@ class Cabin {
   // Asks every app to close and leaves only once they all have, so an app with
   // unsaved work can object. After that the door offers to leave anyway.
   void startLeaving(Leave k) {
+    if (bazaar.busy()) {  // half an update is worse than a late night
+      say("The Bazaar is still working (" + bazaar.jobName() + "). Try again when it is done", 6);
+      return;
+    }
     leaving = k;
     refused = Leave::None;
     leaveBy = now() + 8;
@@ -745,13 +799,30 @@ class Cabin {
     switch (look.kind) {
       case Hit::Case: launchApp(apps[look.i]); break;
       case Hit::Slot: table.show(look.i); break;
-      case Hit::Bazaar: launchInTerminal("Bazaar", {root + "/scripts/bazaar.sh"}); break;
+      case Hit::Bazaar: std::fill(std::begin(held), std::end(held), false), bazaar.open(); break;
+      case Hit::Sofa: sitDown(); break;
       case Hit::Bench: benchMenu(); break;
       case Hit::Door: doorMenu(); break;
       case Hit::Tray: tray.activate(size_t(look.i)); break;
       default: break;
     }
   }
+
+  void sitDown() {
+    V3 at = body.pos + body.forward() * look.t;
+    bool shortEnd = at.x < -1.1f && at.z < .85f;
+    seated = true;
+    glideTo(shortEnd ? V3{-1.42f, .84f, .32f} : V3{std::clamp(at.x, -.95f, 1.25f), .84f, 1.22f});
+    glide.yaw = std::remainder(std::atan2(kTv.x - glide.to.x, glide.to.z - kTv.z) - body.yaw, 2 * float(M_PI));  // the short way round to the TV
+    glide.pitch = .12f - body.pitch;
+    say("Walk to stand up");
+  }
+  void standUp() {
+    seated = false;
+    float x = std::clamp(body.pos.x, -.9f, 1.3f);
+    glideTo({x, 1.65f + floorAt(x, .65f), .65f});
+  }
+  void glideTo(V3 to) { glide = {body.pos, to, 0, 0, 0}; }
 
   float fitDistance() const {  // where the TV exactly fills the tighter screen axis
     float t = std::tan(kFov / 2);
@@ -769,18 +840,38 @@ class Cabin {
     if (u < 0 || v < 0 || u >= 1 || v >= 1) wl.pointerLeave();
     else wl.pointerMotion(u * float(opt.tvW), v * float(opt.tvH), ms());
   }
+  int cardRow() const {  // the search result or menu entry under the pointer, -1 none, -2 outside
+    if (mx < cardX || my < cardY || mx >= cardX + float(cardDrawn.w) || my >= cardY + float(cardDrawn.h)) return -2;
+    return r.cardRow(my - cardY, std::max(1.f, float(h) / 900));
+  }
+  void hover(float x, float y) {
+    mx = x, my = y;
+    if (!menu.items.empty() || search.open) {
+      int i = cardRow();
+      if (!menu.items.empty() ? i >= 0 && i < int(menu.items.size()) : i >= 0 && i < int(search.found.size())) (menu.items.empty() ? search.sel : menu.sel) = i;
+    } else {
+      bazaar.point(x, y);
+    }
+  }
   void button(int b, bool down) {
     if (down) superAlone = false;
-    if (!menu.items.empty() && modes.mode() != Mode::Walk) {
-      if (down && b == 1) menuPick(menu.sel);
-      else if (down) menu.items.clear();
+    if (panelOpen()) {
+      if (!down || b != 1) return;
+      if (menu.items.empty() && !search.open) { bazaar.click(); return; }
+      int i = cardRow();
+      if (i == -2) {
+        if (menu.items.empty()) toggleSearch();
+        else menu.items.clear();
+      } else if (i >= 0) {
+        if (menu.items.empty()) searchKey(SDL_SCANCODE_RETURN);
+        else menuPick(menu.sel);
+      }
       return;
     }
     static const uint32_t map[] = {0, 0x110, 0x112, 0x111, 0x113, 0x114};  // BTN_LEFT, MIDDLE, RIGHT, SIDE, EXTRA
     if (modes.mode() == Mode::Walk) {
       if (down && b == 1) {
-        if (!menu.items.empty()) menuPick(menu.sel);
-        else if (!captured) captured = true;
+        if (!captured) captured = true;
         else interact();
       }
     } else if (b < 6 && (appInput() || !down)) {
@@ -790,6 +881,7 @@ class Cabin {
   void wheel(int dx, int dy) {
     if (!menu.items.empty()) { if (dy) menuMove(dy > 0 ? 1 : -1); return; }
     if (search.open) return;
+    if (bazaar.isOpen()) { if (dy) bazaar.wheel(dy); return; }
     if (appInput()) { wl.pointerAxis(dx, dy, ms()); return; }
     if (look.kind == Hit::Tv && dy) volume(dy < 0 ? "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" : "set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     int bay = look.kind == Hit::Bay ? look.i : look.kind == Hit::Case ? int(apps[look.i].shelf) : -1;
@@ -825,7 +917,7 @@ class Cabin {
     wasLocked = locked;
     const Cursor& c = wl.cursor();
     Cursor::Kind kind = app ? c.kind : Cursor::Default;
-    if (locked || (modes.mode() == Mode::Walk && captured)) kind = Cursor::Hidden;  // not always locked for real, see canLock()
+    if (locked || (modes.mode() == Mode::Walk && captured && !panelOpen())) kind = Cursor::Hidden;  // not always locked for real, see canLock()
     if (kind == Cursor::Image && (c.serial != cursorSerial || !appCursor)) {
       std::vector<uint32_t> px = c.argb;
       for (auto& p : px)  // SDL wants straight alpha
@@ -870,11 +962,12 @@ class Cabin {
     float bt = 1e9f;
     auto test = [&](Hit k, int i, V3 c, V3 s, float range, float bias = 0) {
       float t;
-      if (Aabb{c - s * .5f, c + s * .5f}.hit(o, d, &t) && t < range && t - bias < bt) best = {k, i}, bt = t - bias;
+      if (Aabb{c - s * .5f, c + s * .5f}.hit(o, d, &t) && t < range && t - bias < bt) best = {k, i, t}, bt = t - bias;
     };
     test(Hit::Tv, 0, kTv, {kTvW + .1f, kTvH + .1f, .12f}, 7);
     test(Hit::Bazaar, 0, {5, 1.3f, -2.8f}, {3, 2.6f, 2.4f}, 2.5f);
     test(Hit::Door, 0, {-3.9f, 1.2f, kZ1 + .1f}, {1.6f, 2.4f, .2f}, 2.5f);
+    if (!seated) test(Hit::Sofa, 0, {0, .15f, 1.40f}, {3.9f, 1, .80f}, 2.8f, -9), test(Hit::Sofa, 1, {-1.6f, .15f, .35f}, {.75f, 1, 1.3f}, 2.8f, -9);  // only if nothing else is meant
     test(Hit::Bench, 0, {5.9f, 1.2f, 2.2f}, {1.2f, 1.4f, 4}, 2.5f);
     for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) test(Hit::Tray, i, trayPos(i), {.15f, .15f, .1f}, 4.5f, .3f);
     for (int b = 0; b < kShelves; ++b) {
@@ -891,14 +984,21 @@ class Cabin {
     SDL_GetWindowSizeInPixels(win, &w, &h);
     modes.tick(dt);
     bool walk = modes.mode() == Mode::Walk;
-    bool steer = (walk && captured) || (appInput() && wl.pointerLocked());  // movement matters, not position
+    bool steer = !panelOpen() && ((walk && captured) || (appInput() && wl.pointerLocked()));  // movement matters, not position
     bool grab = steer && hostKeys.canLock() && SDL_GetKeyboardFocus() == win;
     if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab), lastAt = {-1, -1};
-    if (steer && menu.items.empty() && !search.open) edgeTurn(dt);
+    if (steer && !walk) edgeTurn(dt);
     if (SDL_GetWindowKeyboardGrab(win) == walk) SDL_SetWindowKeyboardGrab(win, !walk);  // host shortcuts go to us
-    if (walk && menu.items.empty() && !search.open) {
+    if (glide.t < 1) {
+      float was = smooth(0, 1, glide.t);
+      glide.t = std::min(1.f, glide.t + dt / .6f);
+      float is = smooth(0, 1, glide.t);
+      body.pos = mix(glide.from, glide.to, is);
+      turn(glide.yaw * (is - was), glide.pitch * (is - was));
+    }
+    if (walk && !panelOpen()) {
       float f = float(held[SDL_SCANCODE_W] - held[SDL_SCANCODE_S]), s = float(held[SDL_SCANCODE_D] - held[SDL_SCANCODE_A]);
-      if (float n = std::hypot(f, s); n > 0) {
+      if (float n = std::hypot(f, s); n > 0 && !seated && glide.t >= 1) {
         float v = (held[SDL_SCANCODE_LSHIFT] ? 4.6f : 2.6f) * dt / n, sy = std::sin(body.yaw), cy = std::cos(body.yaw);
         tryMove((sy * f + cy * s) * v, 0);  // one axis at a time slides along walls
         tryMove(0, (-cy * f + sy * s) * v);
@@ -907,10 +1007,11 @@ class Cabin {
       turn(lx * 2 * dt, ly * 1.2f * dt);
       look = pick(body.pos, body.forward());
     }
-    body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
+    if (!seated && glide.t >= 1) body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
     hostKeys.poll();
     notifier.poll();
     tray.poll();
+    bazaar.poll(now());
     checkLeaving();
     syncFocus();
     syncCursor();
@@ -1210,7 +1311,7 @@ class Cabin {
   }
 
   std::string prompt() const {
-    if (modes.mode() != Mode::Walk || search.open) return "";
+    if (modes.mode() != Mode::Walk || panelOpen()) return "";
     if (!captured) return "Click to look around, or use the arrow keys";
     switch (look.kind) {
       case Hit::Tv: return "[E]  Use TV     [F]  Fullscreen    Scroll: volume";
@@ -1218,6 +1319,7 @@ class Cabin {
       case Hit::Bay: return bays[look.i].size() > kPerPage ? "Scroll for more" : "";
       case Hit::Slot: return "[E]  Show " + table.slots[look.i]->name + "     [X]  Close";
       case Hit::Bazaar: return "[E]  Browse packages";
+      case Hit::Sofa: return "[E]  Sit down";
       case Hit::Bench: return "[E]  Workbench";
       case Hit::Tray: return look.i < int(tray.items().size()) ? "[E]  " + tray.items()[size_t(look.i)].name() + "     [X]  Menu" : "";
       case Hit::Door: return session ? "[E]  Lock, log out or shut down" : "[E]  Leave";
@@ -1231,14 +1333,15 @@ class Cabin {
       auto x = r.text(t, int(20 * s), true);
       r.sprite(x.id, std::round((float(w) - float(x.w)) / 2), std::round(y), float(x.w), float(x.h));
     };
-    if (modes.blend() == 0.f) {
+    if (modes.blend() == 0.f && !panelOpen()) {
       auto d = r.text("•", int(18 * s));
       r.sprite(d.id, float(w - d.w) / 2, float(h - d.h) / 2, float(d.w), float(d.h), .8f);
     }
-    if (auto p = prompt(); !p.empty() && menu.items.empty()) line(p, float(h) * .86f);
-    if (modes.mode() == Mode::Focus && modes.blend() <= 1.f)
+    if (auto p = prompt(); !p.empty()) line(p, float(h) * .86f);
+    if (modes.mode() == Mode::Focus && modes.blend() <= 1.f && !bazaar.isOpen())
       line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+1-5]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+1-5]  switch     [Super]  search", float(h) - 46 * s);
     std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
+    bazaar.draw(r, w, h);
     float y = 24 * s;
     for (auto& t : toasts)
       if (t.always || modes.blend() < 2.f) line(t.text, y), y += 44 * s;
@@ -1251,7 +1354,8 @@ class Cabin {
       else for (auto& i : menu.items) k.rows.push_back(i.label);
       auto t = r.card(k, s);
       float y2 = k.typing ? float(h) * .20f : (float(h) - float(t.h)) / 2;
-      r.sprite(t.id, std::round((float(w) - float(t.w)) / 2), std::round(y2), float(t.w), float(t.h));
+      cardDrawn = t, cardX = std::round((float(w) - float(t.w)) / 2), cardY = std::round(y2);
+      r.sprite(t.id, cardX, cardY, float(t.w), float(t.h));
     }
     glDisable(GL_BLEND);
   }
@@ -1337,7 +1441,7 @@ class Cabin {
     wl.info(shown(), &i);
     std::ostringstream o;
     o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " waiting=" << table.waiting.size()
-      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " title=" << i.title;
+      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " title=" << i.title;
     return o.str();
   }
   void runScript() {
@@ -1367,6 +1471,7 @@ class Cabin {
         else launchApp(*it);
       } else if (cmd == "stand") {
         arg >> body.pos.x >> body.pos.z >> body.yaw >> body.pitch;
+        seated = false, glide.t = 1;
         body.pos.y = 1.65f + floorAt(body.pos.x, body.pos.z);
         look = pick(body.pos, body.forward());
       } else if (cmd == "hour") {  // time of day for the light
@@ -1394,7 +1499,8 @@ class Cabin {
       } else if (cmd == "mouse") {
         float x, y;
         arg >> x >> y;
-        pointer(x * float(w), y * float(h));
+        if (panelOpen()) hover(x * float(w), y * float(h));
+        else pointer(x * float(w), y * float(h));
       } else if (cmd == "rel") {
         float x, y;
         arg >> x >> y;
@@ -1412,6 +1518,11 @@ class Cabin {
       } else if (cmd == "found") {  // passes when the selected search result starts with the text
         if (!search.open || search.found.empty() || !search.found[size_t(search.sel)].label.starts_with(rest))
           fail("search shows: " + (search.found.empty() ? "nothing" : search.found[size_t(search.sel)].label));
+      } else if (cmd == "point") {  // over a panel, in its own units
+        float x, y;
+        arg >> x >> y;
+        float s2 = std::min(float(h) / 860, float(w) / 1220);
+        hover((float(w) - 1120 * s2) / 2 + x * s2, (float(h) - 700 * s2) / 2 + y * s2);
       } else if (cmd == "look") {  // passes when the crosshair prompt contains the text
         if (prompt().find(rest) == std::string::npos) fail("prompt is: " + prompt());
       } else if (cmd == "down" || cmd == "up") {

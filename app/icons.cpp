@@ -76,4 +76,23 @@ std::string IconIndex::find(const std::string& icon) {
   return it == index_.end() ? "" : it->second.path;
 }
 
+std::string IconIndex::ofPackage(const std::string& name) {
+  if (catalogue_.empty()) {
+    catalogue_[""];
+    std::error_code ec, ec2;
+    for (fs::directory_iterator repo("/usr/share/swcatalog/icons", ec), end; !ec && repo != end; repo.increment(ec))
+      for (fs::directory_iterator it(repo->path() / "128x128", ec2), stop; !ec2 && it != stop; it.increment(ec2)) {
+        // "package_icon.jxl"; of several icons, the one named like the package is the main one
+        std::string f = it->path().stem().string();
+        auto cut = f.find('_');
+        if (cut == std::string::npos) continue;
+        auto& e = catalogue_[f.substr(0, cut)];
+        if (e.empty() || f.substr(cut + 1) == f.substr(0, cut)) e = it->path().string();
+      }
+  }
+  if (std::string p = find(name); !p.empty()) return p;
+  auto it = catalogue_.find(name);
+  return it == catalogue_.end() ? "" : it->second;
+}
+
 }  // namespace cabin

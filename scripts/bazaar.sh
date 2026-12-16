@@ -1,73 +1,129 @@
 #!/usr/bin/env bash
-# The Bazaar: search and install packages from pacman, paru (AUR) and Flatpak.
-# Runs in a terminal on the TV. Installs go through each tool's own confirmation
-# prompt, and pacman asks for your password itself; nothing here runs as root.
+# What the Bazaar panel knows and does: pacman, paru (AUR) and Flatpak behind one set
+# of commands. Cabin runs it and reads the answers; nothing here runs as root, and
+# sudo asks for the password itself (Cabin shows that question in the panel).
+#
+#   popular | installed | updates | search WORDS   rows: source, package, version, installed, title, description
+#   info SOURCE PACKAGE                            lines: key, value
+#   install SOURCE PACKAGE | remove SOURCE PACKAGE | update
 set -u
-bold=$'\e[1m' green=$'\e[32m' dim=$'\e[2m' off=$'\e[0m'
+export LC_ALL=C.UTF-8 LANGUAGE=
 have() { command -v "$1" >/dev/null; }
 
-search() { # prints "source<TAB>package<TAB>description"
-  local q=$1
-  pacman -Ss -- "$q" 2>/dev/null | awk '/^[^ ]/ {split($1,a,"/"); n=a[2]; i=/\[installed/?" (installed)":""; next} {sub(/^ +/,""); print "pacman\t" n "\t" $0 i}'
-  have paru && paru -Ssa -- "$q" 2>/dev/null | awk '/^[^ ]/ {split($1,a,"/"); n=a[2]; next} {sub(/^ +/,""); print "aur\t" n "\t" $0}'
-  have flatpak && flatpak search --columns=application,description -- "$q" 2>/dev/null | awk -F'\t' '$1 ~ /\./ {print "flatpak\t" $1 "\t" $2}'
+popular='firefox Firefox
+chromium Chromium
+thunderbird Thunderbird
+libreoffice-fresh LibreOffice
+discord Discord
+telegram-desktop Telegram
+signal-desktop Signal
+steam Steam
+lutris Lutris
+prismlauncher Prism Launcher
+vlc VLC
+mpv mpv
+obs-studio OBS Studio
+kdenlive Kdenlive
+audacity Audacity
+gimp GIMP
+krita Krita
+inkscape Inkscape
+blender Blender
+code Code
+neovim Neovim
+obsidian Obsidian
+qbittorrent qBittorrent
+keepassxc KeePassXC'
+
+# Reads "Name : value" blocks from pacman -Si or -Qi, prints rows. $1: file with installed names.
+blocks() {
+  awk -v inst="$1" '
+    BEGIN { while ((getline n < inst) > 0) have[n] = 1 }
+    /^Name  / { n = $3 }
+    /^Version  / { v = $3 }
+    /^Description  / { sub(/^[^:]*: /, ""); if (!seen[n]++) print "pacman\t" n "\t" v "\t" (n in have ? 1 : 0) "\t\t" $0 }'
 }
 
-# Exact matches first, then names starting with the query, then the rest. CachyOS
-# carries many packages in several repos; pacman picks the repo, so list them once.
-rank() { awk -F'\t' -v q="$1" '!seen[$1 FS $2]++ {r = $2==q ? 0 : index($2,q)==1 ? 1 : index($2,q) ? 2 : 3; print r "\t" $0}' | sort -s -n -k1,1 | cut -f2-; }
+search() {
+  local words escaped=() w
+  read -ra words <<<"$1"
+  # pacman takes patterns; people type names such as "c++"
+  for w in "${words[@]}"; do escaped+=("$(sed 's/[][\\.*^$+?(){}|]/\\&/g' <<<"$w")"); done
+  ((${#escaped[@]})) || return
+  pacman -Ss -- "${escaped[@]}" 2>/dev/null | awk '/^[^ ]/ {split($1,a,"/"); n=a[2]; v=$2; i=/\[installed/?1:0; next} {sub(/^ +/,""); print "pacman\t" n "\t" v "\t" i "\t\t" $0}'
+  have paru && paru -Ssa -- "$1" 2>/dev/null | awk '/^[^ ]/ {split($1,a,"/"); n=a[2]; v=$2; i=/\[[Ii]nstalled/?1:0; next} {sub(/^ +/,""); print "aur\t" n "\t" v "\t" i "\t\t" $0}'
+  have flatpak && flatpak search --columns=application,version,name,description -- "$1" 2>/dev/null | awk -F'\t' '$1 ~ /\./ {print "flatpak\t" $1 "\t" $2 "\t0\t" $3 "\t" $4}'
+}
 
-if [[ ${1:-} == --search ]]; then search "${2:?query}" | rank "$2"; exit; fi
+# Exact matches first, then names starting with the query, then the rest; within each,
+# programs before libraries and add-ons. CachyOS carries many packages in several
+# repos; pacman picks the repo, so list them once.
+rank() {
+  awk -F'\t' -v OFS='\t' -v q="${1,,}" -v list="$popular" -v programs="$(ls /usr/share/swcatalog/icons/*/64x64 2>/dev/null | sed -n 's/_.*//p' | sort -u)" '
+    BEGIN {n = split(list, l, "\n"); for (i = 1; i <= n; i++) {p = index(l[i], " "); title[substr(l[i], 1, p - 1)] = substr(l[i], p + 1)}
+           n = split(programs, l, "\n"); for (i = 1; i <= n; i++) program[l[i]] = 1}
+    !seen[$1 FS $2]++ {
+      if ($5 == "") $5 = title[$2]
+      n = tolower($2); t = tolower($5)
+      r = n==q || t==q ? 0 : index(n,q)==1 || index(t,q)==1 ? 1 : index(n,q) ? 4 : index(tolower($6),q) ? 6 : 9
+      print r + ($2 in title ? -3 : $2 in program || $1 == "flatpak" ? 1 : 2) "\t" $0
+    }' | sort -s -n -k1,1 | cut -f2- | head -n 80
+}
 
-pause() { read -rsn1 -p $'\nPress any key to continue '; echo; }
-
-install_one() { # source, package
+info() { # source, package
+  local app
   case $1 in
-    pacman) sudo pacman -S --needed -- "$2" ;;
-    aur) paru -S --needed -- "$2" ;;
-    flatpak) flatpak install -- "$2" ;;
-  esac
+    flatpak)
+      flatpak remote-info flathub "$2" 2>/dev/null | awk -F': +' '/^ *Version:/ {print "version\t" $2} /^ *License:/ {print "licence\t" $2} /^ *Download/ {print "download\t" $2} /^ *Installed/ {print "size\t" $2}'
+      flatpak info -- "$2" >/dev/null 2>&1 && printf 'installed\t1\napp\t%s.desktop\n' "$2"
+      return ;;
+    aur) paru -Sia -- "$2" 2>/dev/null ;;
+    *) pacman -Si -- "$2" 2>/dev/null || pacman -Qi -- "$2" 2>/dev/null ;;
+  esac | awk '/^Version  / && !v++ {print "version\t" $3} /^URL  / && !u++ {print "url\t" $3} /^Licenses  / && !l++ {sub(/^[^:]*: /,""); print "licence\t" $0}
+    /^Download Size  / && !d++ {sub(/^[^:]*: /,""); print "download\t" $0} /^Installed Size  / && !s++ {sub(/^[^:]*: /,""); print "size\t" $0} /^Description  / && !e++ {sub(/^[^:]*: /,""); print "about\t" $0}'
+  if pacman -Qq -- "$2" >/dev/null 2>&1; then
+    printf 'installed\t1\n'
+    pacman -Rsp --print-format '%n' -- "$2" 2>/dev/null | grep -vxF -- "$2" | paste -sd ' ' | sed "s/^/also\t/"
+    app=$(pacman -Qlq -- "$2" 2>/dev/null | grep -m1 '/usr/share/applications/[^/]*\.desktop$') && printf 'app\t%s\n' "${app##*/}"
+  elif [[ $1 == pacman ]]; then
+    pacman -Sp --print-format '%n' -- "$2" 2>/dev/null | grep -vxF -- "$2" | paste -sd ' ' | sed "s/^/also\t/"
+  fi
+  return 0
 }
 
-shop() { # query
-  local q=$1 rows n i src name desc
-  mapfile -t rows < <(search "$q" | rank "$q" | head -n 25)
-  if ((${#rows[@]} == 0)); then echo "\"Nothing like that in stock.\""; return; fi
-  for i in "${!rows[@]}"; do
-    IFS=$'\t' read -r src name desc <<<"${rows[i]}"
-    printf '%s%3d%s  %-8s %s%-28s%s %s\n' "$green" $((i + 1)) "$off" "$src" "$bold" "$name" "$off" "${desc:0:90}"
-  done
-  read -erp "Number to install (empty to search again): " n
-  [[ $n =~ ^[0-9]{1,3}$ ]] && n=$((10#$n)) && ((n >= 1 && n <= ${#rows[@]})) || return
-  IFS=$'\t' read -r src name _ <<<"${rows[n - 1]}"
-  if install_one "$src" "$name"; then echo "\"Pleasure doing business. It's on your shelf.\""
-  else echo "\"That didn't go through.\""; fi
-}
-
-remove() {
-  local q name
-  read -erp "Remove which package? " q
-  [[ -n $q ]] || return
-  if pacman -Qq -- "$q" >/dev/null 2>&1; then sudo pacman -Rs -- "$q"; return; fi
-  if have flatpak && flatpak info -- "$q" >/dev/null 2>&1; then flatpak uninstall -- "$q"; return; fi
-  echo "\"You don't own that. Did you mean one of these?\""
-  pacman -Qq | grep -iF -- "$q" | head -n 10
-}
-
-update() {
-  if have paru; then paru -Syu; else sudo pacman -Syu; fi
-  have flatpak && flatpak update
-}
-
-printf '%s\n' "${green}${bold}THE BAZAAR${off}" "\"Welcome in. What are you looking for?\"" ""
-have paru || echo "${dim}(paru is not installed, so no AUR results)${off}"
-have flatpak || echo "${dim}(flatpak is not installed, so no Flatpak results)${off}"
-
-[[ -n ${1:-} ]] && shop "$1"
-while read -erp $'\nSearch, or :update  :remove  (empty to leave): ' q && [[ -n $q ]]; do
-  case $q in
-    :u*) update; pause ;;
-    :r*) remove; pause ;;
-    *) shop "$q" ;;
-  esac
-done
+case ${1:-} in
+  popular)
+    all=$(mktemp); trap 'rm -f "$all"' EXIT; pacman -Qq > "$all"
+    # shellcheck disable=SC2046
+    pacman -Si $(cut -d' ' -f1 <<<"$popular") 2>/dev/null | blocks "$all" |  # then back into the order above
+      awk -F'\t' -v OFS='\t' -v list="$popular" 'BEGIN {n = split(list, l, "\n"); for (i = 1; i <= n; i++) {p = index(l[i], " "); k[i] = substr(l[i], 1, p - 1); t[k[i]] = substr(l[i], p + 1)}}
+        {$5 = t[$2]; row[$2] = $0} END {for (i = 1; i <= n; i++) if (k[i] in row) print row[k[i]]}' ;;
+  installed) # programs with a menu entry, and what you installed from Flatpak
+    all=$(mktemp); trap 'rm -f "$all"' EXIT; pacman -Qq > "$all"
+    # shellcheck disable=SC2046
+    pacman -Qi $(pacman -Qqo /usr/share/applications/*.desktop 2>/dev/null | sort -u) 2>/dev/null | blocks "$all"
+    have flatpak && flatpak list --app --columns=application,version,name,description 2>/dev/null | awk -F'\t' '$1 ~ /\./ {print "flatpak\t" $1 "\t" $2 "\t1\t" $3 "\t" $4}' ;;
+  updates)
+    { if have checkupdates; then checkupdates 2>/dev/null; else pacman -Qu 2>/dev/null; fi
+      have paru && paru -Qua 2>/dev/null | sed 's/^/aur /'; } |
+      awk '{s = "pacman"; if ($1 == "aur") {s = "aur"; $1 = ""; $0 = $0; $1 = $1} print s "\t" $1 "\t" $4 "\t1\t\t" $2 "  →  " $4}'
+    have flatpak && flatpak remote-ls --updates --columns=application,version,name 2>/dev/null | awk -F'\t' '$1 ~ /\./ {print "flatpak\t" $1 "\t" $2 "\t1\t" $3 "\tNew version " $2}' ;;
+  search) search "${2:?}" | rank "$2" ;;
+  info) info "${2:?}" "${3:?}" ;;
+  install)
+    case ${2:?} in
+      pacman) sudo pacman -S --needed --noconfirm -- "${3:?}" ;;
+      aur) paru -S --needed --noconfirm --skipreview -- "${3:?}" ;;
+      flatpak) sudo flatpak install -y --noninteractive flathub "${3:?}" ;;
+    esac ;;
+  remove)
+    case ${2:?} in
+      flatpak) sudo flatpak uninstall -y --noninteractive "${3:?}" ;;
+      *) sudo pacman -Rs --noconfirm -- "${3:?}" ;;
+    esac ;;
+  update)
+    sudo pacman -Syu --noconfirm || exit
+    if have paru; then paru -Sua --noconfirm --skipreview || exit; fi
+    if have flatpak; then sudo flatpak update -y --noninteractive; fi ;;
+  *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac

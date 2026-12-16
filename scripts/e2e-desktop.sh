@@ -8,13 +8,29 @@ out=$PWD/build/e2e-desktop; rm -rf "$out"; mkdir -p "$out/data/applications" "$o
 # The Bazaar runs against stand-ins that only record what they were asked to do.
 cat > "$out/bin/sudo" <<S
 #!/bin/sh
-echo "\$*" >> $out/sudo.log
+for try in 1 2 3; do
+  stty -echo < /dev/tty
+  printf '%s' "\$SUDO_PROMPT" > /dev/tty
+  read -r pw < /dev/tty
+  stty echo < /dev/tty
+  if [ "\$pw" = 'Open Sesame' ]; then
+    echo "\$*" >> $out/sudo.log
+    case "\$*" in *-S*)
+      printf ':: Retrieving packages...\\n gadget-2-1-x86_64  4.0 MiB  2.0 MiB/s 00:01 [#####-----]  50%%\\r'; sleep .7
+      printf '(1/1) installing gadget  [##########] 100%%\\n'; sleep .5; touch $out/have ;;
+    *) rm -f $out/have ;; esac
+    exit 0
+  fi
+done
+exit 1
 S
 cat > "$out/bin/pacman" <<S
 #!/bin/sh
 case "\$1" in
   -Ss) printf 'extra/other 1-1\n    Mentions gadget here\nextra/gadget 2-1\n    A gadget\ncachyos/gadget 2-1\n    A gadget\n' ;;
-  -Qq) [ "\$3" = gadget ] ;;
+  -Si) printf 'Name            : %s\nVersion         : 2-1\nDescription     : A gadget\nDownload Size   : 4.00 MiB\n' "\$3" ;;
+  -Sp) printf 'libgadget\ngadget\n' ;;
+  -Qq) [ -z "\$3" ] || [ -e $out/have ] ;;
 esac
 S
 chmod +x "$out/bin/"*
@@ -89,23 +105,82 @@ type chat
 wait 100
 found Bazaar: install "chat"
 press Escape
-# Bazaar, started from search
+# Bazaar, started from search: a panel, so no window opens
 press super
 type gadget
 found Bazaar: install "gadget"
 press Return
-until windows=3
+until bazaar=ready
+shot $out/bazaar.png
+# Install with the mouse, then get the password wrong once
+point 900 611
+click
+until bazaar=confirm
+shot $out/confirm.png
+point 1000 611
+click
+until bazaar=password
+type wrong
+press Return
+wait 400
+until bazaar=password
+type Open Sesame
+shot $out/password.png
+press Return
+until bazaar=working
+wait 400
+shot $out/working.png
+# Leaving the panel does not stop the work, and nobody can log out meanwhile
+press Escape
+until bazaar=closed
+press super
+type log out
+press Return
+wait 100
+toast still working
 wait 1500
-type 1
-press Return
-wait 700
-type :remove
-press Return
+toast Bazaar: gadget is on your shelf
+# Back at the counter, hand it back; cancel at the password, then go through with it
+stand 4.4 0.3 0.15 -0.03
+wait 200
+press E
 wait 300
 type gadget
+wait 300
+until bazaar=ready
+press Delete
+until bazaar=confirm
 press Return
-wait 600
-shot $out/bazaar.png
+until bazaar=password
+press Escape
+until bazaar=failed
+press Return
+until bazaar=ready
+press Delete
+until bazaar=confirm
+press Return
+until bazaar=password
+type Open Sesame
+press Return
+until bazaar=done
+shot $out/done.png
+press Escape
+until bazaar=closed
+until windows=2
+# The couch
+stand 0.3 3.2 0 -0.6
+wait 200
+look Sit down
+press E
+until seated=1
+wait 800
+look Use TV
+shot $out/couch.png
+hold W
+wait 50
+until seated=0
+wait 1000
+release W
 quit
 S
 unit=cabin-desktop-e2e-$$.scope
@@ -125,5 +200,7 @@ has services "Event 3" "tray menu entry in a submenu works"
 has services "bye" "quitting from the tray menu works, and the icon goes away"
 has services "PlayPause" "play/pause key reaches the player"
 has services "Next" "next-track key reaches the player"
-has sudo.log "pacman -S --needed -- gadget" "Bazaar installs the best match"
-has sudo.log "pacman -Rs -- gadget" "Bazaar removes a package"
+has sudo.log "pacman -S --needed --noconfirm -- gadget" "Bazaar installs, after a wrong and a right password"
+has sudo.log "pacman -Rs --noconfirm -- gadget" "Bazaar removes a package"
+if [[ $(wc -l < "$out/sudo.log") == 2 ]]; then echo "ok   nothing else ran as root"; else echo "FAIL sudo ran:"; cat "$out/sudo.log"; exit 1; fi
+if grep -rqs -e "Open Sesame" "$out/log"; then echo "FAIL the password is in the log"; exit 1; else echo "ok   the password is not logged"; fi

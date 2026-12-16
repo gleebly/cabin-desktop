@@ -3,8 +3,9 @@
 ## Packages
 
     sudo pacman -S --needed base-devel wayland libxkbcommon libepoxy mesa \
-        sdl3 pango cairo libpng librsvg xorg-xwayland libxcb xcb-util-wm \
-        kwin polkit-kde-agent xdg-desktop-portal-gtk alacritty
+        sdl3 pango cairo libpng libjxl librsvg xorg-xwayland libxcb xcb-util-wm \
+        kwin polkit-kde-agent xdg-desktop-portal-gtk alacritty \
+        pacman-contrib archlinux-appstream-data
     sudo pacman -S --needed vulkan-radeon btop flatpak paru   # optional
 
 Wayland protocol files are included in `protocols/`. GL must run on EGL and
@@ -72,9 +73,10 @@ tested in a real login. Screen sharing does not work yet.
 ## Troubleshooting
 
 - **Looking around in a virtual machine**: the default "tablet" pointer reports positions
-  rather than movement. Cabin then steers by position, and keeps turning for up to 4 s
-  while the pointer rests at a screen edge. Passing a USB mouse through to the machine
-  gives normal mouse look, which is better for games. Arrow keys always work.
+  rather than movement. Cabin then turns the view with the position: from one side of the
+  screen to the other is a bit more than all the way round. For normal, endless mouse
+  look, remove the "Tablet" device from the machine's settings (the viewer then captures
+  the mouse when you click) or pass a USB mouse through. Arrow keys always work.
 - **An app never appears**: Cabin says so 3 s after it exits. In a window,
   the usual cause is a copy already running outside.
 - **`dmabuf off` at startup**: GL is running in software. Check `eglinfo -B`.
