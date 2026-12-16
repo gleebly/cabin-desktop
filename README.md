@@ -13,6 +13,11 @@ follows the clock: sun through the patio doors by day, lamps and stars at night.
 |---|---|
 | ![The shelf](docs/img/shelf.png) | ![The Bazaar](docs/img/bazaar.png) |
 
+With more than one monitor the room goes on to the left and right, and any app can have
+a side monitor to itself:
+
+![Three monitors, with an editor on the right one](docs/img/monitors.png)
+
 ## Install
 
 For **CachyOS, Arch Linux** and other systems with pacman. Paste this in a terminal:
@@ -58,6 +63,7 @@ young: keep another desktop installed next to it.
 | Couch | `E` to sit down, walk to stand up |
 | TV bench | Background apps show their tray icons here: `E` opens one, `X` shows its menu |
 | Using the TV | `Ctrl+1`-`5` switch app, `Super+F` fullscreen, `Ctrl+Esc` stand up |
+| Side monitors | `Super+Left` or `Super+Right` sends the app you use one monitor over, or the case you look at on the coffee table. It stays there while you walk. At the TV the mouse crosses all monitors; click an app to type in it |
 | Anywhere | Tap `Super` and type to find an app, switch to one, or shut down (`/` also works while walking) |
 | Anywhere | `Super+L` locks; volume and media keys work |
 

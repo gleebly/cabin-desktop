@@ -13,15 +13,15 @@
 | Video holds off the lock screen | Written, not tested |
 | Bazaar panel | Search, details and updates work with the real package lists. Install and remove tested with a stand-in pacman, not yet with a real package |
 | Sitting on the couch | Done |
+| Several monitors | Room and apps on the monitors left and right, tested with three virtual ones in KWin, not yet in a real login. Dragging from one to another is written, not tested |
 
 ## Next: living in it
 
 1. Runs as a login session in a virtual machine; next is bare metal.
 2. Steam and a Proton game.
 3. Screen blanking when idle, brightness keys, Bluetooth.
-4. More than one monitor: the room opens on the primary one, the others stay empty.
-5. Screen sharing, input methods, HiDPI scaling.
-6. Tray icons for old X11 programs that predate StatusNotifierItem.
+4. Screen sharing, input methods, HiDPI scaling.
+5. Tray icons for old X11 programs that predate StatusNotifierItem.
 
 ## Later: the room
 

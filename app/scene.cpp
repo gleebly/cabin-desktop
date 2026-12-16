@@ -157,31 +157,32 @@ void Scene::setMoving(const Mesh& m, bool shape) {
 }
 
 void Scene::resize(int w, int h) {
+  Target& t = *t_;
   int want = simple ? 0 : w * h > 5'000'000 ? 2 : 4;
-  if (w == w_ && h == h_) return;
-  w_ = w, h_ = h, samples_ = want;
-  glDeleteFramebuffers(1, &msFbo_), glDeleteFramebuffers(1, &fbo_), glDeleteFramebuffers(2, halfFbo_), glDeleteFramebuffers(2, mirFbo_), glDeleteFramebuffers(kGlowLevels, glowFbo_);
-  glDeleteRenderbuffers(1, &msColor_), glDeleteRenderbuffers(1, &msDepth_);
-  glDeleteTextures(1, &color_), glDeleteTextures(1, &depthTex_), glDeleteTextures(2, half_), glDeleteTextures(2, mirTex_), glDeleteTextures(kGlowLevels, glow_);
-  msFbo_ = msColor_ = msDepth_ = 0;
-  levels_ = simple ? 1 : 7;
-  glGenTextures(1, &color_), glBindTexture(GL_TEXTURE_2D, color_), glTexStorage2D(GL_TEXTURE_2D, levels_, GL_RGBA16F, w, h);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels_ > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  if (w == t.w && h == t.h) return;
+  t.w = w, t.h = h, t.samples = want;
+  glDeleteFramebuffers(1, &t.msFbo), glDeleteFramebuffers(1, &t.fbo), glDeleteFramebuffers(2, t.halfFbo), glDeleteFramebuffers(2, t.mirFbo), glDeleteFramebuffers(kGlowLevels, t.glowFbo);
+  glDeleteRenderbuffers(1, &t.msColor), glDeleteRenderbuffers(1, &t.msDepth);
+  glDeleteTextures(1, &t.color), glDeleteTextures(1, &t.depth), glDeleteTextures(2, t.half), glDeleteTextures(2, t.mir), glDeleteTextures(kGlowLevels, t.glow);
+  t.msFbo = t.msColor = t.msDepth = 0;
+  t.levels = simple ? 1 : 7;
+  glGenTextures(1, &t.color), glBindTexture(GL_TEXTURE_2D, t.color), glTexStorage2D(GL_TEXTURE_2D, t.levels, GL_RGBA16F, w, h);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t.levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   for (GLenum p : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, p, GL_CLAMP_TO_EDGE);
-  std::fill(f_.was, f_.was + 16, 0.f);
-  depthTex_ = texture2D(GL_DEPTH_COMPONENT24, w, h, GL_NEAREST);
-  fbo_ = framebuffer(color_);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex_, 0);
-  if (samples_) {
-    glGenFramebuffers(1, &msFbo_), glBindFramebuffer(GL_FRAMEBUFFER, msFbo_);
-    glGenRenderbuffers(1, &msColor_), glBindRenderbuffer(GL_RENDERBUFFER, msColor_), glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples_, GL_RGBA16F, w, h);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msColor_);
-    glGenRenderbuffers(1, &msDepth_), glBindRenderbuffer(GL_RENDERBUFFER, msDepth_), glRenderbufferStorageMultisample(GL_RENDERBUFFER, samples_, GL_DEPTH_COMPONENT24, w, h);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, msDepth_);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "cabin: the GPU cannot smooth edges at %dx%d\n", w, h), samples_ = 0;
+  std::fill(t.was, t.was + 16, 0.f);
+  t.depth = texture2D(GL_DEPTH_COMPONENT24, w, h, GL_NEAREST);
+  t.fbo = framebuffer(t.color);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t.depth, 0);
+  if (t.samples) {
+    glGenFramebuffers(1, &t.msFbo), glBindFramebuffer(GL_FRAMEBUFFER, t.msFbo);
+    glGenRenderbuffers(1, &t.msColor), glBindRenderbuffer(GL_RENDERBUFFER, t.msColor), glRenderbufferStorageMultisample(GL_RENDERBUFFER, t.samples, GL_RGBA16F, w, h);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t.msColor);
+    glGenRenderbuffers(1, &t.msDepth), glBindRenderbuffer(GL_RENDERBUFFER, t.msDepth), glRenderbufferStorageMultisample(GL_RENDERBUFFER, t.samples, GL_DEPTH_COMPONENT24, w, h);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t.msDepth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "cabin: the GPU cannot smooth edges at %dx%d\n", w, h), t.samples = 0;
   }
-  for (int i = 0; i < 2; ++i) half_[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), halfFbo_[i] = framebuffer(half_[i]), mirTex_[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), mirFbo_[i] = framebuffer(mirTex_[i]);
-  for (int i = 0; i < kGlowLevels; ++i) glow_[i] = texture2D(GL_R11F_G11F_B10F, std::max(1, w >> (i + 1)), std::max(1, h >> (i + 1)), GL_LINEAR), glowFbo_[i] = framebuffer(glow_[i]);
+  for (int i = 0; i < 2; ++i) t.half[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), t.halfFbo[i] = framebuffer(t.half[i]), t.mir[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), t.mirFbo[i] = framebuffer(t.mir[i]);
+  for (int i = 0; i < kGlowLevels; ++i) t.glow[i] = texture2D(GL_R11F_G11F_B10F, std::max(1, w >> (i + 1)), std::max(1, h >> (i + 1)), GL_LINEAR), t.glowFbo[i] = framebuffer(t.glow[i]);
 }
 
 void Scene::light(float hour) {
@@ -249,15 +250,25 @@ void Scene::bounce(int rounds) {
 }
 
 void Scene::begin(const View& v) {
-  view_ = v;
+  t_ = &targets_[v.screen];
+  Target& t = *t_;
   resize(v.w, v.h);
   const Camera& c = v.cam;
   float fy = 1 / std::tan(v.fov / 2), a = float(v.w) / float(v.h), view[16], proj[16];
   V3 f = c.forward();
   lookAlong(c.pos, f, view);
+  if (v.turn) {  // about the eyes' own upright axis, so the picture runs on across the edge when looking up or down
+    float s = std::sin(v.turn), k = std::cos(v.turn);
+    for (int i = 0; i < 4; ++i) {
+      float x = view[i * 4], z = view[i * 4 + 2];
+      view[i * 4] = x * k + z * s, view[i * 4 + 2] = z * k - x * s;
+    }
+    f = V3{view[2], view[6], view[10]} * -1;
+  }
   perspective(fy / a, fy, kNear, kFar, proj);
   mul(proj, view, f_.vp);
   set(f_.eye, c.pos), set(f_.right, V3{view[0], view[4], view[8]} * (a / fy)), set(f_.up, V3{view[1], view[5], view[9]} * (1 / fy)), set(f_.fwd, f);
+  std::copy(t.was, t.was + 16, f_.was);
   f_.misc[0] = v.seconds, f_.misc[1] = simple, f_.misc[2] = float(v.w), f_.misc[3] = float(v.h);
   set(f_.tv, kTv), f_.tvSize[0] = kTvW / 2, f_.tvSize[1] = kTvH / 2;
 
@@ -268,8 +279,8 @@ void Scene::begin(const View& v) {
   // Eyes adjust on the way out; from inside, the garden is shown darker than it would be.
   float want = out ? mix(2.6f, .42f, f_.sky[0]) : mix(2.2f, 2.75f, f_.sky[0]), dim = out ? 1 : mix(1.25f, .36f, smooth(0, 1, f_.sky[0] + f_.sky[1] * .7f));
   float step = jump || !f_.sky[3] ? 1 : .05f;
-  f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
-  float t = v.seconds, flicker = .86f + .07f * std::sin(t * 9.1f + std::sin(t * 3.7f) * 2) + .05f * std::sin(t * 17.3f + 1) + .06f * std::sin(t * 5.3f + std::sin(t * 1.9f) * 3);
+  if (v.first) f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
+  float sec = v.seconds, flicker = .86f + .07f * std::sin(sec * 9.1f + std::sin(sec * 3.7f) * 2) + .05f * std::sin(sec * 17.3f + 1) + .06f * std::sin(sec * 5.3f + std::sin(sec * 1.9f) * 3);
   set(f_.lampCol[kFireLamp], fire_ * flicker);
   glBindBufferBase(GL_UNIFORM_BUFFER, 0, frameUbo_);
   glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof f_, &f_);
@@ -279,8 +290,8 @@ void Scene::begin(const View& v) {
   glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D, v.tv);
   glActiveTexture(GL_TEXTURE2), glBindTexture(GL_TEXTURE_2D, sunTex_);
   glActiveTexture(GL_TEXTURE3), glBindTexture(GL_TEXTURE_2D_ARRAY, lampTex_);
-  glActiveTexture(GL_TEXTURE8), glBindTexture(GL_TEXTURE_2D, mirTex_[0]);
-  if (!simple) {
+  glActiveTexture(GL_TEXTURE8), glBindTexture(GL_TEXTURE_2D, t.mir[0]);
+  if (!simple && v.first) {
     if (jump) giRound_ = 0, bounce(16);
     else if (dirty_) giRound_ = std::min(giRound_, 24);
     if (giRound_ < 72) bounce(1);
@@ -289,7 +300,7 @@ void Scene::begin(const View& v) {
   for (GLuint k = 0; k < 3; ++k) glActiveTexture(GL_TEXTURE4 + k), glBindTexture(GL_TEXTURE_3D, gi_[giNow_][k]);
   glActiveTexture(GL_TEXTURE0);
 
-  glBindFramebuffer(GL_FRAMEBUFFER, samples_ ? msFbo_ : fbo_);
+  glBindFramebuffer(GL_FRAMEBUFFER, t.samples ? t.msFbo : t.fbo);
   glViewport(0, 0, v.w, v.h);
   glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LEQUAL);
   glClearColor(0, 0, 0, 1), glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -318,34 +329,35 @@ void Scene::pass(GLuint prog, GLuint fbo, int w, int h) {
 }
 
 void Scene::end() {
+  Target& t = *t_;
   glDisable(GL_BLEND), glDisable(GL_DEPTH_TEST);
-  if (samples_) {
-    glBindFramebuffer(GL_READ_FRAMEBUFFER, msFbo_), glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_);
-    glBlitFramebuffer(0, 0, w_, h_, 0, 0, w_, h_, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+  if (t.samples) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, t.msFbo), glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    glBlitFramebuffer(0, 0, t.w, t.h, 0, 0, t.w, t.h, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
   }
   auto bind = [](GLenum unit, GLuint t) { glActiveTexture(unit), glBindTexture(GL_TEXTURE_2D, t); };
-  int hw = (w_ + 1) / 2, hh = (h_ + 1) / 2;
+  int hw = (t.w + 1) / 2, hh = (t.h + 1) / 2;
   if (!simple) {
-    bind(GL_TEXTURE0, depthTex_), pass(ao_, halfFbo_[0], hw, hh);
+    bind(GL_TEXTURE0, t.depth), pass(ao_, t.halfFbo[0], hw, hh);
     glUseProgram(blur_);
-    glUniform2f(uBlurStep_, 1.f / float(hw), 0), bind(GL_TEXTURE0, half_[0]), pass(0, halfFbo_[1], hw, hh);
-    glUniform2f(uBlurStep_, 0, 1.f / float(hh)), bind(GL_TEXTURE0, half_[1]), pass(0, halfFbo_[0], hw, hh);
+    glUniform2f(uBlurStep_, 1.f / float(hw), 0), bind(GL_TEXTURE0, t.half[0]), pass(0, t.halfFbo[1], hw, hh);
+    glUniform2f(uBlurStep_, 0, 1.f / float(hh)), bind(GL_TEXTURE0, t.half[1]), pass(0, t.halfFbo[0], hw, hh);
     // Reflections, for the next frame to use
-    bind(GL_TEXTURE8, color_), glGenerateMipmap(GL_TEXTURE_2D), bind(GL_TEXTURE0, depthTex_), pass(mirror_, mirFbo_[0], hw, hh);
-    glUseProgram(soft_), bind(GL_TEXTURE7, half_[0]);
-    glUniform2f(uSoftStep_, 1.f / float(hw), 0), bind(GL_TEXTURE0, mirTex_[0]), pass(0, mirFbo_[1], hw, hh);
-    glUniform2f(uSoftStep_, 0, 1.f / float(hh)), bind(GL_TEXTURE0, mirTex_[1]), pass(0, mirFbo_[0], hw, hh);
-    std::copy(f_.vp, f_.vp + 16, f_.was);
+    bind(GL_TEXTURE8, t.color), glGenerateMipmap(GL_TEXTURE_2D), bind(GL_TEXTURE0, t.depth), pass(mirror_, t.mirFbo[0], hw, hh);
+    glUseProgram(soft_), bind(GL_TEXTURE7, t.half[0]);
+    glUniform2f(uSoftStep_, 1.f / float(hw), 0), bind(GL_TEXTURE0, t.mir[0]), pass(0, t.mirFbo[1], hw, hh);
+    glUniform2f(uSoftStep_, 0, 1.f / float(hh)), bind(GL_TEXTURE0, t.mir[1]), pass(0, t.mirFbo[0], hw, hh);
+    std::copy(f_.vp, f_.vp + 16, t.was);
   }
-  auto gw = [&](int i) { return std::max(1, w_ >> (i + 1)); };
-  auto gh = [&](int i) { return std::max(1, h_ >> (i + 1)); };
+  auto gw = [&](int i) { return std::max(1, t.w >> (i + 1)); };
+  auto gh = [&](int i) { return std::max(1, t.h >> (i + 1)); };
   glUseProgram(down_);
-  for (int i = 0; i < kGlowLevels; ++i) glUniform1i(uDown_[0], i == 0), bind(GL_TEXTURE0, i ? glow_[i - 1] : color_), pass(0, glowFbo_[i], gw(i), gh(i));
+  for (int i = 0; i < kGlowLevels; ++i) glUniform1i(uDown_[0], i == 0), bind(GL_TEXTURE0, i ? t.glow[i - 1] : t.color), pass(0, t.glowFbo[i], gw(i), gh(i));
   glUseProgram(up_), glEnable(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE);
-  for (int i = kGlowLevels - 1; i > 0; --i) glUniform1f(uUp_, .85f), bind(GL_TEXTURE0, glow_[i]), pass(0, glowFbo_[i - 1], gw(i - 1), gh(i - 1));
+  for (int i = kGlowLevels - 1; i > 0; --i) glUniform1f(uUp_, .85f), bind(GL_TEXTURE0, t.glow[i]), pass(0, t.glowFbo[i - 1], gw(i - 1), gh(i - 1));
   glDisable(GL_BLEND);
-  bind(GL_TEXTURE7, half_[0]), bind(GL_TEXTURE1, glow_[0]), bind(GL_TEXTURE0, color_);
-  pass(post_, 0, w_, h_);
+  bind(GL_TEXTURE7, t.half[0]), bind(GL_TEXTURE1, t.glow[0]), bind(GL_TEXTURE0, t.color);
+  pass(post_, 0, t.w, t.h);
   glActiveTexture(GL_TEXTURE0);
 }
 

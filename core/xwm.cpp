@@ -778,6 +778,13 @@ void Xwm::focus(uint32_t w) {
   p->wantFocus = w;
   if (p->c && !xcb_connection_has_error(p->c)) p->applyFocus(), xcb_flush(p->c);
 }
+void Xwm::raise(uint32_t win) {
+  auto it = p->wins.find(win);
+  if (!p->c || it == p->wins.end() || !it->second.mapped) return;
+  uint32_t above = XCB_STACK_MODE_ABOVE;
+  xcb_configure_window(p->c, win, XCB_CONFIG_WINDOW_STACK_MODE, &above);
+  xcb_flush(p->c);
+}
 void Xwm::close(uint32_t w) { p->close(w); }
 void Xwm::offerClipboard(const std::vector<std::string>& m) {
   bool had = p->haveOffer;

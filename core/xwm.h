@@ -52,6 +52,7 @@ class Xwm {
   const XWin* find(uint32_t win) const;
   bool sameClient(uint32_t a, uint32_t b) const;
   void focus(uint32_t win);  // 0 = no X11 window has the keyboard
+  void raise(uint32_t win);  // above the others, keyboard unchanged
   void close(uint32_t win);
   void offerClipboard(const std::vector<std::string>& mimes);  // a Wayland app copied
   void requestClipboard(const std::string& mime, int fd);      // read the X11 clipboard into fd

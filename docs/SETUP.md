@@ -66,9 +66,13 @@ The keyboard layout is taken from KWin, or from the desktop outside.
 
 ## Monitors
 
-The room opens on your primary monitor; the others stay black for now. Choose the primary
-one in Plasma, under System Settings > Display & Monitor, and log in to Cabin again. If
-none is set, Cabin takes the middle one.
+The room opens on your primary monitor and continues on the ones directly left and right of
+it. Choose the primary one, and how they are arranged, in Plasma under System Settings >
+Display & Monitor, then log in to Cabin again. If none is primary, Cabin takes the middle
+one. A fourth monitor, or one above or below, stays black. Apps on a side monitor are drawn
+at the resolution of the primary one and scaled.
+
+Unplugging a side monitor brings its app back to the coffee table.
 
 ## Programs that start with the session
 

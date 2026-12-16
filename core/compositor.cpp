@@ -332,7 +332,8 @@ struct Compositor::Impl {
   WindowId nextId = 1;
 
   std::vector<wl_resource*> pointers, keyboards, dataDevices, seats;
-  WindowId focusWin = 0;
+  WindowId focusWin = 0;  // has the keyboard
+  WindowId ptrWin = 0;    // has the pointer
   Surface* kbFocus = nullptr;
   Surface* ptrFocus = nullptr;
   double ptrX = 0, ptrY = 0;          // window pixels
@@ -711,6 +712,7 @@ struct Compositor::Impl {
       WindowId id = x->id;
       dropTarget(id);
       if (focusWin == id) focusWin = 0;
+      if (ptrWin == id) ptrWin = 0;
       if (ev.unmapped) ev.unmapped(id);
     }
     refocus();
@@ -789,6 +791,14 @@ struct Compositor::Impl {
     return nullptr;
   }
 
+  void closeMenus() {
+    for (auto* g = topGrab(); g && g->popup;) {
+      auto* next = g->parent;
+      xdg_popup_send_popup_done(g->popup);
+      g = next;
+    }
+  }
+
   // Keyboard goes to the newest grabbing popup, else the newest dialog, else the window.
   void refocus() {
     Surface* want = nullptr;
@@ -853,7 +863,7 @@ struct Compositor::Impl {
   // holds only while the pointer is on their surface, so leaving the TV ends it.
   void updateConstraint() {
     Constraint* want = nullptr;
-    if (ptrFocus && kbFocus)
+    if (ptrFocus && kbFocus && ptrWin == focusWin)  // not for an app the pointer merely passes over
       for (auto* k : constraints) if (k->s == ptrFocus && !k->dead) want = k;
     if (want == active) return;
     if (auto* old = active) {
@@ -869,7 +879,7 @@ struct Compositor::Impl {
     else zwp_confined_pointer_v1_send_confined(want->res);
   }
   Surface* hitTest(double x, double y, int& ox, int& oy) {
-    auto list = layout(focusWin);
+    auto list = layout(ptrWin);
     for (auto it = list.rbegin(); it != list.rend(); ++it) {
       double lx = x - it->x, ly = y - it->y;
       if (!Rect{0, 0, it->s->width(), it->s->height()}.has(lx, ly)) continue;
@@ -1430,7 +1440,7 @@ void I::dragMotion(double x, double y, uint32_t ms) {
   int ox = 0, oy = 0;
   Surface* hit = hitTest(x, y, ox, oy);
   if (hit && !drag.src && wl_resource_get_client(hit->res) != drag.client) hit = nullptr;  // private to its app
-  if (auto* r = byId(focusWin); r && drag.icon) targets[r->id].dirty = true;
+  if (auto* r = byId(ptrWin); r && drag.icon) targets[r->id].dirty = true;
   auto lx = wl_fixed_from_double(x - ox), ly = wl_fixed_from_double(y - oy);
   if (hit == drag.target) {
     if (hit) each(dataDevices, hit, [&](wl_resource* d) { wl_data_device_send_motion(d, ms, lx, ly); });
@@ -1458,7 +1468,7 @@ void I::endDrag(bool dropped) {
   dragLeave();
   if (!ok && drag.src) wl_data_source_send_cancelled(drag.src->res);
   drag = {};
-  if (auto* r = byId(focusWin)) targets[r->id].dirty = true;
+  if (auto* r = byId(ptrWin)) targets[r->id].dirty = true;
 }
 
 const struct wl_data_device_interface I::dataDeviceImpl = {
@@ -2058,7 +2068,7 @@ unsigned Compositor::texture(WindowId id) {
   glBindVertexArray(p->vao);
   glActiveTexture(GL_TEXTURE0);
   auto list = p->layout(id);
-  if (p->drag.icon && id == p->focusWin) I::placeTree(p->drag.icon, int(p->ptrX), int(p->ptrY), list);
+  if (p->drag.icon && id == p->ptrWin) I::placeTree(p->drag.icon, int(p->ptrX), int(p->ptrY), list);
   for (auto& d : list) {
     Surface* s = d.s;
     float sx = 0, sy = 0, sw = 1, sh = 1;
@@ -2082,8 +2092,8 @@ unsigned Compositor::texture(WindowId id) {
 
 void Compositor::frameDone(WindowId id, uint32_t ms) {
   auto list = p->layout(id);
-  if (p->cursorSurface && id == p->focusWin) list.push_back({p->cursorSurface, 0, 0});  // animated cursors
-  if (p->drag.icon && id == p->focusWin) I::placeTree(p->drag.icon, 0, 0, list);
+  if (p->cursorSurface && id == p->ptrWin) list.push_back({p->cursorSurface, 0, 0});  // animated cursors
+  if (p->drag.icon && id == p->ptrWin) I::placeTree(p->drag.icon, 0, 0, list);
   for (auto& d : list) {
     wl_resource *cb, *tmp;
     wl_resource_for_each_safe(cb, tmp, &d.s->frames) {
@@ -2111,6 +2121,7 @@ void Compositor::close(WindowId id) {
 
 void Compositor::focus(WindowId id) {
   if (id == p->focusWin) return;
+  p->closeMenus();
   p->endDrag(false);
   WindowId old = p->focusWin;
   p->setPointerFocus(nullptr, 0, 0);
@@ -2133,7 +2144,18 @@ void Compositor::setLocks(bool caps, bool num, uint32_t layout) {
   p->each(p->keyboards, p->kbFocus, [&](wl_resource* k) { p->sendMods(k); });
 }
 
-void Compositor::pointerMotion(double x, double y, uint32_t ms) { if (p->focusWin) p->motion(x, y, ms); }
+void Compositor::pointerMotion(WindowId id, double x, double y, uint32_t ms) {
+  if (!p->focusWin) return;
+  bool held = !p->buttons.empty() && !p->drag.active;
+  if (id != p->ptrWin && p->byId(id) && !held && !p->active) {
+    if (p->drag.icon)
+      if (auto* was = p->byId(p->ptrWin)) p->targets[was->id].dirty = true;
+    p->ptrWin = id;
+    p->xwm.raise(p->byId(id)->xwin);  // X11 sends the pointer to whichever window is on top
+  }
+  if (id == p->ptrWin) p->motion(x, y, ms);
+}
+bool Compositor::dragging() const { return p->drag.active; }
 bool Compositor::keepsAwake(WindowId id) const {
   auto list = p->layout(id);
   for (auto& [r, s] : p->inhibitors)
@@ -2146,15 +2168,11 @@ void Compositor::pointerButton(uint32_t b, bool down, uint32_t ms) {
   if (down) {
     if (!p->focusWin) return;
     // A click outside an open menu dismisses the menu and is consumed.
-    if (auto* g = p->topGrab()) {
+    if (p->topGrab()) {
       auto* under = p->ptrFocus ? I::xdgOf(p->ptrFocus) : nullptr;
       bool inMenu = under && under->popup && under->grab;
       if (!inMenu) {
-        while (g && g->popup) {
-          auto* next = g->parent;
-          xdg_popup_send_popup_done(g->popup);
-          g = next;
-        }
+        p->closeMenus();
         return;
       }
     }

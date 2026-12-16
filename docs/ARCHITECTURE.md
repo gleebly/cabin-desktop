@@ -192,6 +192,27 @@ Outside the screen the pointer leaves the app.
   `Ctrl+Esc`, whatever the game does.
 - Copy and paste works between X11 and Wayland apps, for the focused app only.
 
+## More than one monitor
+
+Cabin has a window on the primary monitor and one on each monitor beside it. All three
+share one GL context and one scene.
+
+- **The room** is drawn once per monitor from the same eyes, turned by half the width of
+  both views, so edges meet, also when looking up. Light and shadows are worked out once
+  per frame. With monitors to the side each view is narrower (0.8 instead of 1.1 radians
+  high), as the others show the rest.
+- **Apps** belong to a slot as always; `SlotTable` also knows which slot is on which
+  screen and which screen has the keyboard. A side with no app shows the room.
+- **Pointer and keyboard are separate**: hovering and scrolling work in any app on
+  display, typing goes to the one clicked last. Pointer lock needs both.
+- **Pace**: the middle monitor sets it. Walking draws the sides every frame. At the TV a
+  room view to the side is drawn 20 times a second, and during a fullscreen app it stands
+  still, so games keep the GPU.
+- KWin gives each window its monitor. Which one is primary is asked over a short
+  connection of its own (`monitors.cpp`), because SDL does not know.
+
+Three 1080p views of the room take 3.4 ms of GPU time per frame on an RX 7800 XT.
+
 ## Performance
 
 Cabin's own work per frame, with a 100 Hz Vulkan app on the TV (RX 7800 XT, in a VM):

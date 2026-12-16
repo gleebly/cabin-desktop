@@ -226,7 +226,7 @@ Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
   std::vector<Piece> pieces;
   for (size_t i = 0; pill && i < s.size();) {
     size_t a = s.find('[', i), b = a == std::string::npos ? a : s.find(']', a);
-    if (b == std::string::npos || b - a > 12) break;
+    if (b == std::string::npos || b - a > 16) break;
     if (a > i) pieces.push_back({s.substr(i, a - i), false});
     pieces.push_back({s.substr(a + 1, b - a - 1), true});
     i = b + 1;

@@ -47,18 +47,17 @@ void global(void* d, wl_registry* r, uint32_t name, const char* iface, uint32_t 
 }
 }  // namespace
 
-bool primaryMonitor(wl_display* host, int* x, int* y) {
+bool primaryMonitor(int* x, int* y) {
+  // A connection of its own: KWin tells every window which monitors it is on, by each
+  // handle the program has for them, and SDL crashes on handles that are gone by then.
+  wl_display* host = wl_display_connect(nullptr);
   if (!host) return false;
   Found f;
-  wl_event_queue* queue = wl_display_create_queue(host);  // separate from SDL's, so neither steals events
-  auto* wrapped = static_cast<wl_display*>(wl_proxy_create_wrapper(host));
-  wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(wrapped), queue);
-  wl_registry* registry = wl_display_get_registry(wrapped);
-  wl_proxy_wrapper_destroy(wrapped);
   static const wl_registry_listener rl = {global, [](void*, wl_registry*, uint32_t) {}};
+  wl_registry* registry = wl_display_get_registry(host);
   wl_registry_add_listener(registry, &rl, &f);
-  wl_display_roundtrip_queue(host, queue);  // what there is
-  wl_display_roundtrip_queue(host, queue);  // and its details
+  wl_display_roundtrip(host);  // what there is
+  wl_display_roundtrip(host);  // and its details
 
   bool ok = false;
   for (auto& o : f.outputs) {
@@ -67,7 +66,7 @@ bool primaryMonitor(wl_display* host, int* x, int* y) {
   }
   if (f.order) kde_output_order_v1_destroy(f.order);
   wl_registry_destroy(registry);
-  wl_event_queue_destroy(queue);
+  wl_display_disconnect(host);
   return ok;
 }
 

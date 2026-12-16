@@ -40,7 +40,7 @@ extern char** environ;
 namespace {
 
 constexpr float kLook = .0022f;  // radians per unit of mouse movement
-constexpr float kFov = 1.1f;
+constexpr float kFov = 1.1f, kFovSides = .8f;  // narrower with monitors to the side, which show the rest
 constexpr int kPerPage = kCols * kRows;
 
 // USB HID usage (= SDL scancode) to evdev keycode; same table as Linux usbkbd.
@@ -97,7 +97,7 @@ class Cabin {
  public:
   struct Options {
     int tvW = 0, tvH = 0, w = 1600, h = 900;  // tv 0x0: match the monitor
-    bool fullscreen = false, bareF = false;
+    bool fullscreen = false, bareF = false, sides = false;  // sides: as if there were monitors left and right
     std::string script;
   } opt;
 
@@ -117,11 +117,13 @@ class Cabin {
       update(dt);
       benchBegin();
       draw();
-      benchEnd();
       for (auto& p : shots)
         if (!savePng(p, w, h)) fail("cannot write " + p);
-      shots.clear();
+      SDL_GL_SetSwapInterval(1);  // the middle monitor sets the pace
       SDL_GL_SwapWindow(win);
+      drawSides();
+      benchEnd();
+      shots.clear();
     }
     shutdown();
     if (after == Leave::Restart) power("reboot");
@@ -132,6 +134,18 @@ class Cabin {
  private:
   SDL_Window* win = nullptr;
   SDL_GLContext gl = nullptr;
+  // The monitors left and right of it: more of the room, or an app put there.
+  struct Side {
+    SDL_Window* win = nullptr;
+    SDL_DisplayID display = 0;
+    int w = 0, h = 0;
+    double drawn = -99;
+    WindowId had = 0;  // what it showed last
+  } side[2];
+  int over = 0;  // the screen with the pointer: -1, 0 or 1
+  float fov = kFov;
+  double placeAt = 0, focusLost = 0, nextRaise = 0;
+  bool roomReady = false;  // light and cases are up to date for this frame
   Compositor wl;
   Renderer r;
   ModeMachine modes;
@@ -208,6 +222,8 @@ class Cabin {
   }
   // What the TV shows and where input goes.
   WindowId shown() const { return sysWins.empty() ? table.activeWindow() : sysWins.back(); }
+  WindowId shownOn(int screen) const { return screen ? table.windowOn(screen) : shown(); }
+  WindowId typing() const { return sysWins.empty() ? table.windowOn(table.at) : sysWins.back(); }
   void fail(const std::string& s) {
     std::fprintf(stderr, "cabin: FAILED: %s\n", s.c_str());
     exitCode = 1;
@@ -223,35 +239,88 @@ class Cabin {
       if (SDL_Rect b; SDL_GetDisplayBounds(ids[i], &b)) all.push_back({b, ids[i]});
     SDL_free(ids);
     if (all.empty()) return SDL_GetPrimaryDisplay();
-    if (primaryMonitor(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetGlobalProperties(), SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER, nullptr)), &x, &y))
+    if (!strcmp(SDL_GetCurrentVideoDriver(), "wayland") && primaryMonitor(&x, &y))
       for (auto& [b, id] : all)
         if (b.x == x && b.y == y) return id;
     std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.first.x < b.first.x; });
     return all[(all.size() - 1) / 2].second;
   }
 
+  // Opens a window on the monitors next to the room's, at the start and whenever monitors
+  // come or go. A third one to a side stays black.
+  void placeSides() {
+    placeAt = 0;
+    SDL_DisplayID want[2] = {};
+    if (opt.sides) want[0] = want[1] = SDL_GetPrimaryDisplay();
+    else if (session && opt.fullscreen) {
+      SDL_DisplayID home = homeDisplay();
+      if (SDL_GetDisplayForWindow(win) != home) SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED_DISPLAY(home), SDL_WINDOWPOS_CENTERED_DISPLAY(home)), SDL_SyncWindow(win);
+      SDL_Rect m, b, best[2];
+      SDL_GetDisplayBounds(home, &m);
+      int n = 0;
+      SDL_DisplayID* ids = SDL_GetDisplays(&n);
+      for (int i = 0; i < n; ++i) {
+        if (ids[i] == home || !SDL_GetDisplayBounds(ids[i], &b) || b.y >= m.y + m.h || b.y + b.h <= m.y) continue;
+        int k = b.x + b.w <= m.x ? 0 : b.x >= m.x + m.w ? 1 : -1;
+        if (k >= 0 && (!want[k] || (k ? b.x < best[1].x : b.x > best[0].x))) want[k] = ids[i], best[k] = b;
+      }
+      SDL_free(ids);
+    }
+    bool opened = false;
+    for (int k = 0; k < 2; ++k) {
+      Side& s = side[k];
+      if (s.display == want[k]) continue;
+      if (s.win) SDL_GL_MakeCurrent(win, gl), SDL_DestroyWindow(s.win);
+      s = {};
+      if (want[k]) s.win = openWindow(k ? "Cabin, right" : "Cabin, left", want[k]), s.display = want[k], opened = true;
+      if (s.win) SDL_SetWindowKeyboardGrab(s.win, modes.mode() != Mode::Walk);
+    }
+    SDL_GL_MakeCurrent(win, gl);
+    if (opened && !opt.sides) SDL_RaiseWindow(win);
+    over = 0, lastAt = {-1, -1};
+    table.setSides({side[0].win != nullptr, side[1].win != nullptr});
+    fov = side[0].win || side[1].win ? kFovSides : kFov;
+  }
+  SDL_Window* openWindow(const char* title, SDL_DisplayID on) {
+    SDL_PropertiesID p = SDL_CreateProperties();
+    SDL_SetStringProperty(p, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title);
+    SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, opt.w);
+    SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, opt.h);
+    for (auto* b : {SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN})
+      SDL_SetBooleanProperty(p, b, true);
+    if (opt.fullscreen) {
+      SDL_SetBooleanProperty(p, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+      for (auto* at : {SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_PROP_WINDOW_CREATE_Y_NUMBER}) SDL_SetNumberProperty(p, at, SDL_WINDOWPOS_CENTERED_DISPLAY(on));
+    }
+    SDL_Window* made = SDL_CreateWindowWithProperties(p);
+    SDL_DestroyProperties(p);
+    return made;
+  }
+  SDL_Window* windowOn(int screen) const { return screen ? side[screen > 0].win : win; }
+  std::pair<int, int> pixels(int screen) const { return screen ? std::pair{side[screen > 0].w, side[screen > 0].h} : std::pair{w, h}; }
+  int screenOf(SDL_WindowID id) const {
+    for (int k : {-1, 1}) if (windowOn(k) && SDL_GetWindowID(windowOn(k)) == id) return k;
+    return 0;
+  }
+  // The one of our windows with the host's keyboard.
+  SDL_Window* front() const {
+    SDL_Window* f = SDL_GetKeyboardFocus();
+    return f && (f == side[0].win || f == side[1].win) ? f : win;
+  }
+
   bool init() {
     SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");  // DMA-BUF import needs EGL, not GLX
     SDL_SetHint(SDL_HINT_APP_ID, "cabin-desktop");
+    if (session) SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");  // the first click on another monitor counts
     if (!SDL_Init(SDL_INIT_VIDEO)) { fail(SDL_GetError()); return false; }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    SDL_PropertiesID p = SDL_CreateProperties();
-    SDL_SetStringProperty(p, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Cabin");
-    SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, opt.w);
-    SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, opt.h);
-    for (auto* on : {SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN})
-      SDL_SetBooleanProperty(p, on, true);
-    if (opt.fullscreen) {
-      SDL_SetBooleanProperty(p, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
-      for (auto* at : {SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_PROP_WINDOW_CREATE_Y_NUMBER}) SDL_SetNumberProperty(p, at, SDL_WINDOWPOS_CENTERED_DISPLAY(homeDisplay()));
-    }
-    win = SDL_CreateWindowWithProperties(p);
-    SDL_DestroyProperties(p);
+    win = openWindow("Cabin", homeDisplay());
     gl = win ? SDL_GL_CreateContext(win) : nullptr;
     if (!gl) { fail(SDL_GetError()); return false; }
     SDL_GL_SetSwapInterval(1);
+    placeSides();
     std::fprintf(stderr, "cabin: GPU %s\n", glGetString(GL_RENDERER));
 
     std::error_code ec;
@@ -401,7 +470,7 @@ class Cabin {
   }
   void freeSlot(int i) {
     if (table.remove(i)) startSlot(i);
-    if (table.active < 0 && sysWins.empty()) modes.leave();  // a promoted app may still be loading; wait for it
+    if (!table.anyShown() && sysWins.empty()) modes.leave();  // a promoted app may still be loading; wait for it
   }
 
   void launch(std::string name, std::vector<std::string> argv, std::string dir = "", std::string icon = "") {
@@ -486,7 +555,7 @@ class Cabin {
   }
   void onUnmapped(WindowId id) {
     if (std::erase(sysWins, id)) {
-      if (!shown() && table.active < 0) modes.leave();
+      if (!shown() && !table.anyShown()) modes.leave();
       return;
     }
     std::erase_if(table.waiting, [&](const AppCase& c) { return c.window == id; });
@@ -528,36 +597,48 @@ class Cabin {
       case SDL_EVENT_QUIT: quit = true; break;
       case SDL_EVENT_WINDOW_FOCUS_LOST:
         std::fill(std::begin(held), std::end(held), false);
-        wl.focus(0);
+        focusLost = now();  // perhaps only to another monitor of ours
+        break;
+      case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit |= e.window.windowID == SDL_GetWindowID(win); break;
+      case SDL_EVENT_DISPLAY_ADDED:
+      case SDL_EVENT_DISPLAY_REMOVED:
+      case SDL_EVENT_DISPLAY_MOVED:
+        if (session && opt.fullscreen) placeAt = now() + 1;  // once they have settled
         break;
       case SDL_EVENT_KEY_DOWN:
       case SDL_EVENT_KEY_UP:
         if (!e.key.repeat || search.open || bazaar.isOpen()) key(e.key.scancode, e.key.down);  // clients do their own repeat
         break;
       case SDL_EVENT_MOUSE_MOTION: {
-        float dx = e.motion.xrel, dy = e.motion.yrel, d = SDL_GetWindowPixelDensity(win);
-        bool locked = SDL_GetWindowRelativeMouseMode(win);
+        int on = screenOf(e.motion.windowID);
+        SDL_Window* sw = windowOn(on);
+        bool entered = on != over && !wl.dragging();
+        if (entered) over = on, lastAt = {-1, -1};
+        auto [pw, ph] = pixels(on);
+        float dx = e.motion.xrel, dy = e.motion.yrel, d = SDL_GetWindowPixelDensity(sw), ww = float(pw), wh = float(ph);
+        bool locked = SDL_GetWindowRelativeMouseMode(sw);
         if (locked) lastAt = {-1, -1};
         else {
           dx = lastAt.x < 0 ? 0 : e.motion.x - lastAt.x, dy = lastAt.x < 0 ? 0 : e.motion.y - lastAt.y;
           lastAt = {e.motion.x, e.motion.y};
         }
-        if (!dx && !dy) break;  // some compositors repeat the position
+        if (!dx && !dy && !entered) break;  // some compositors repeat the position
         // Gone and back somewhere else, such as outside a virtual machine's window: that
         // is like lifting a mouse, and the view stays where it was.
-        bool lifted = !locked && now() - lastMove > .2 && std::hypot(dx * d / float(w), dy * d / float(h)) > .05f;
+        bool lifted = !locked && now() - lastMove > .2 && std::hypot(dx * d / ww, dy * d / wh) > .05f;
         lastMove = now();
         if (panelOpen()) {
-          hover(e.motion.x * d, e.motion.y * d);
+          if (over) hover(-1e4f, -1e4f);  // panels are on the middle monitor
+          else hover(e.motion.x * d, e.motion.y * d);
         } else if (modes.mode() == Mode::Walk) {
           if (!captured || lifted) break;
           if (locked || !hostKeys.positionsOnly()) turn(dx * kLook, -dy * kLook);
-          else steerBy(dx * d / float(w), dy * d / float(h), e.motion.y * d / float(h));
-        } else if (appInput()) {
-          wl.pointerRelative(dx, dy, ms());
-          if (!wl.pointerLocked()) pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
+          else steerBy(dx * d / ww, dy * d / wh, e.motion.y * d / wh);
         } else {
-          pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
+          if (appInput() && (dx || dy)) wl.pointerRelative(dx, dy, ms());
+          if (appInput() && wl.pointerLocked()) break;
+          if (wl.dragging()) carry(on, e.motion.x, e.motion.y);  // a held button keeps reporting to the window it began in
+          else pointer(e.motion.x * d, e.motion.y * d);
         }
         break;
       }
@@ -578,9 +659,9 @@ class Cabin {
   // A game that takes the pointer needs endless movement, so for it a pointer resting at
   // the edge keeps going. Not forever: it may have left for another window or machine.
   void edgeTurn(float dt) {
-    if (!hostKeys.positionsOnly() || lastAt.x < 0 || SDL_GetKeyboardFocus() != win || now() - lastMove > 4) return;
+    if (!hostKeys.positionsOnly() || lastAt.x < 0 || SDL_GetKeyboardFocus() != front() || now() - lastMove > 4) return;
     int ww, wh;
-    SDL_GetWindowSize(win, &ww, &wh);
+    SDL_GetWindowSize(windowOn(over), &ww, &wh);
     auto push = [](float p, float size) {
       float m = size * .07f;
       return p < m ? (p - m) / m : p > size - m ? (p - size + m) / m : 0.f;
@@ -606,6 +687,11 @@ class Cabin {
       return;
     }
     if (systemKey(sc)) return;
+    if ((sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT) && (held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI]) && (side[0].win || side[1].win)) {
+      held[sc] = false;  // not for looking around
+      if (!panelOpen()) moveApp(sc == SDL_SCANCODE_LEFT ? -1 : 1);
+      return;
+    }
     if (!menu.items.empty()) { menuKey(sc); return; }
     if (search.open) { searchKey(sc); return; }
     if (bazaar.isOpen()) { bazaar.key(sc, typed(sc)); syncFocus(); return; }
@@ -635,10 +721,23 @@ class Cabin {
         break;
     }
     if (before == Mode::Walk && modes.mode() != Mode::Walk) {
+      if (look.kind == Hit::Tv && table.active >= 0) table.at = 0;
       std::erase_if(toasts, [](auto& t) { return !t.always; });  // keep the app's picture clear
+      over = 0;
       SDL_WarpMouseInWindow(win, float(w) / 2 / SDL_GetWindowPixelDensity(win), float(h) / 2 / SDL_GetWindowPixelDensity(win));
       mx = float(w) / 2, my = float(h) / 2;
     }
+    syncFocus();
+  }
+
+  // Super+Left and Super+Right: the app in use goes one monitor over, the keyboard with it.
+  void moveApp(int dir) {
+    int i = modes.mode() == Mode::Walk && look.kind == Hit::Slot ? look.i : table.typing();
+    if (i < 0) { say("No app to move"); return; }
+    table.show(i);
+    if (!table.move(dir)) return;
+    const char* where[] = {"on the left monitor", "on the TV", "on the right monitor"};
+    say(table.slots[i]->name + " is " + where[table.at + 1], 2.5, true);
     syncFocus();
   }
 
@@ -864,20 +963,41 @@ class Cabin {
   void glideTo(V3 to) { glide = {body.pos, to, 0, 0, 0}; }
 
   float fitDistance() const {  // where the TV exactly fills the tighter screen axis
-    float t = std::tan(kFov / 2);
+    float t = std::tan(fov / 2);
     return std::max(kTvH / (2 * t), kTvW / (2 * t * float(w) / float(h)));
   }
   float tvDistance() const { return fitDistance() * mix(1 / .86f, 1, std::clamp(modes.blend() - 1, 0.f, 1.f)); }
 
-  // Monitor pixel -> TV plane -> Wayland window pixel.
+  // Monitor pixel -> TV plane, or the app's picture on a side monitor -> Wayland window pixel.
   void pointer(float x, float y) {
     mx = x, my = y;
-    if (!appInput() || !shown()) return;
-    float t = std::tan(kFov / 2) * tvDistance(), a = float(w) / float(h);
-    float u = .5f + (x / float(w) * 2 - 1) * a * t / kTvW;
-    float v = .5f + (y / float(h) * 2 - 1) * t / kTvH;
-    if (u < 0 || v < 0 || u >= 1 || v >= 1) wl.pointerLeave();
-    else wl.pointerMotion(u * float(opt.tvW), v * float(opt.tvH), ms());
+    if (!appInput()) return;
+    WindowId id = shownOn(over);
+    auto [pw, ph] = pixels(over);
+    float u, v;
+    if (over) {  // as in Renderer::blitFit
+      float k = std::min(float(pw) / float(opt.tvW), float(ph) / float(opt.tvH));
+      u = .5f + (x - float(pw) / 2) / (float(opt.tvW) * k), v = .5f + (y - float(ph) / 2) / (float(opt.tvH) * k);
+    } else {
+      float t = std::tan(fov / 2) * tvDistance(), a = float(w) / float(h);
+      u = .5f + (x / float(w) * 2 - 1) * a * t / kTvW;
+      v = .5f + (y / float(h) * 2 - 1) * t / kTvH;
+    }
+    if (!id || u < 0 || v < 0 || u >= 1 || v >= 1) wl.pointerLeave();
+    else wl.pointerMotion(id, u * float(opt.tvW), v * float(opt.tvH), ms());
+  }
+  // Something dragged across monitors: finds the one it is over from a position relative to another.
+  void carry(int from, float x, float y) {
+    int ww, wh;
+    SDL_GetWindowSize(windowOn(from), &ww, &wh);
+    if (x < 0 && from > -1 && windowOn(from - 1)) {
+      SDL_GetWindowSize(windowOn(--from), &ww, &wh), x += float(ww);
+    } else if (x >= float(ww) && from < 1 && windowOn(from + 1)) {
+      x -= float(ww), ++from;
+    }
+    over = from;
+    float d = SDL_GetWindowPixelDensity(windowOn(from));
+    pointer(x * d, y * d);
   }
   int cardRow() const {  // the search result or menu entry under the pointer, -1 none, -2 outside
     if (mx < cardX || my < cardY || mx >= cardX + float(cardDrawn.w) || my >= cardY + float(cardDrawn.h)) return -2;
@@ -914,6 +1034,7 @@ class Cabin {
         else interact();
       }
     } else if (b < 6 && (appInput() || !down)) {
+      if (down && over != table.at && table.on(over) >= 0) table.at = over, syncFocus();  // click to type there
       wl.pointerButton(map[b], down, ms());
     }
   }
@@ -930,7 +1051,7 @@ class Cabin {
   }
 
   void syncFocus() {
-    WindowId want = appInput() ? shown() : 0;
+    WindowId want = appInput() ? typing() : 0;
     static WindowId had = 0;
     wl.focus(want);
     static uint32_t layout = 0;
@@ -946,8 +1067,8 @@ class Cabin {
   void syncCursor() {
     bool app = appInput(), locked = app && wl.pointerLocked();
     if (wasLocked && !locked && modes.mode() != Mode::Walk) {
-      if (double x, y; wl.takeCursorHint(&x, &y)) {  // back to where the game left it
-        float t = std::tan(kFov / 2) * tvDistance(), a = float(w) / float(h), d = SDL_GetWindowPixelDensity(win);
+      if (double x, y; wl.takeCursorHint(&x, &y) && !over) {  // back to where the game left it
+        float t = std::tan(fov / 2) * tvDistance(), a = float(w) / float(h), d = SDL_GetWindowPixelDensity(win);
         mx = ((float(x) / float(opt.tvW) - .5f) * kTvW / (a * t) + 1) / 2 * float(w);
         my = ((float(y) / float(opt.tvH) - .5f) * kTvH / t + 1) / 2 * float(h);
         SDL_WarpMouseInWindow(win, mx / d, my / d);
@@ -1021,13 +1142,26 @@ class Cabin {
 
   void update(float dt) {
     SDL_GetWindowSizeInPixels(win, &w, &h);
+    for (auto& s : side) if (s.win) SDL_GetWindowSizeInPixels(s.win, &s.w, &s.h);
+    if (placeAt && now() > placeAt) placeSides();
+    if (focusLost && SDL_GetKeyboardFocus()) focusLost = 0;
+    if (focusLost && now() - focusLost > .1) focusLost = 0, wl.focus(0);
     modes.tick(dt);
     bool walk = modes.mode() == Mode::Walk;
     bool steer = !panelOpen() && ((walk && captured) || (appInput() && wl.pointerLocked()));  // movement matters, not position
-    bool grab = steer && hostKeys.canLock() && SDL_GetKeyboardFocus() == win;
-    if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab), lastAt = {-1, -1};
+    // The mouse can be held only by the window that has the keyboard too, so that goes to
+    // whichever monitor the pointer was on.
+    if (steer && now() - lastMove < .2 && now() > nextRaise && SDL_GetKeyboardFocus() && SDL_GetKeyboardFocus() != windowOn(over)) {
+      nextRaise = now() + .3;
+      SDL_RaiseWindow(windowOn(over));
+    }
+    for (int k : {-1, 0, 1})
+      if (SDL_Window* to = windowOn(k)) {
+        bool grab = steer && hostKeys.canLock() && SDL_GetKeyboardFocus() == to;
+        if (SDL_GetWindowRelativeMouseMode(to) != grab) SDL_SetWindowRelativeMouseMode(to, grab), lastAt = {-1, -1};
+        if (SDL_GetWindowKeyboardGrab(to) == walk) SDL_SetWindowKeyboardGrab(to, !walk);  // host shortcuts go to us
+      }
     if (steer && !walk) edgeTurn(dt);
-    if (SDL_GetWindowKeyboardGrab(win) == walk) SDL_SetWindowKeyboardGrab(win, !walk);  // host shortcuts go to us
     if (glide.t < 1) {
       float was = smooth(0, 1, glide.t);
       glide.t = std::min(1.f, glide.t + dt / .6f);
@@ -1054,21 +1188,22 @@ class Cabin {
     checkLeaving();
     syncFocus();
     syncCursor();
-    if (modes.mode() == Mode::Full && !modes.settled()) pointer(mx, my);
+    if (modes.mode() == Mode::Full && !modes.settled() && !over) pointer(mx, my);
     if (now() >= nextSample) {
       nextSample = now() + 1;
       metrics.sample();
       paintPanel();
       paintClock();
       checkShelf();
-      bool want = shown() && wl.keepsAwake(shown());  // a video on the TV holds off the lock screen
+      bool want = false;
+      for (int k : {-1, 0, 1}) want |= shownOn(k) && wl.keepsAwake(shownOn(k));  // a video on the TV holds off the lock screen
       if (want != awake) {
         if (want) SDL_DisableScreenSaver();
         else SDL_EnableScreenSaver();
         awake = want;
       }
       for (int i = 0; i < SlotTable::kSlots; ++i)  // hidden apps tick at 1 Hz instead of stalling
-        if (table.slots[i] && table.slots[i]->window && table.slots[i]->window != shown()) wl.frameDone(table.slots[i]->window, ms());
+        if (table.slots[i] && table.slots[i]->window && table.slots[i]->window != shown() && (table.screenOf(i) == SlotTable::kHidden || !table.screenOf(i))) wl.frameDone(table.slots[i]->window, ms());
     }
   }
   void tryMove(float dx, float dz) {
@@ -1198,28 +1333,59 @@ class Cabin {
   // ---- drawing --------------------------------------------------------------------------
   void draw() {
     WindowId aw = shown();
-    GLuint tv = aw ? wl.texture(aw) : 0;
-    int tw = opt.tvW, th = opt.tvH;
-    if (!tv) tv = idle.id, tw = idle.w, th = idle.h;
-
-    if (modes.blend() == 2.f) {
-      r.blitFit(tv, tw, th, w, h);  // the room is not drawn at all
-    } else {
-      float t = std::min(1.f, modes.blend());
-      t = t * t * (3 - 2 * t);
-      Camera c;
-      c.pos = mix(body.pos, kTv + V3{0, 0, tvDistance()}, t);
-      c.yaw = std::remainder(body.yaw, 6.2831853f) * (1 - t);
-      c.pitch = body.pitch * (1 - t);
-      arrange();
-      scene.begin({c, w, h, kFov, tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600))});
-      scene.picture(tv, kTv + V3{0, 0, .031f}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0}, Scene::Screen);
-      drawPictures();
-      scene.end();
-    }
+    Picture tv = tvPicture();
+    roomReady = false;
+    if (modes.blend() == 2.f) r.blitFit(tv.id, tv.w, tv.h, w, h);  // the room is not drawn at all
+    else drawRoom(0, w, h, tv.id);
     hud();
     if (aw) wl.frameDone(aw, ms());
     wl.flush();
+  }
+  struct Picture { GLuint id; int w, h; };
+  Picture tvPicture() {
+    GLuint t = shown() ? wl.texture(shown()) : 0;
+    return t ? Picture{t, opt.tvW, opt.tvH} : Picture{idle.id, idle.w, idle.h};
+  }
+  void drawRoom(int screen, int pw, int ph, GLuint tv) {
+    float t = std::min(1.f, modes.blend());
+    t = t * t * (3 - 2 * t);
+    Camera c;
+    c.pos = mix(body.pos, kTv + V3{0, 0, tvDistance()}, t);
+    c.yaw = std::remainder(body.yaw, 6.2831853f) * (1 - t);
+    c.pitch = body.pitch * (1 - t);
+    if (!roomReady) arrange();
+    // Half of what the middle monitor sees and half of this one: the edges meet.
+    auto half = [&](int x, int y) { return std::atan(std::tan(fov / 2) * float(x) / float(y)); };
+    float aside = screen ? float(screen) * (half(w, h) + half(pw, ph)) : 0;
+    scene.begin({c, pw, ph, fov, tv, hour >= 0 ? hour : clockHour(), float(std::fmod(now(), 3600)), screen < 0 ? 1 : screen > 0 ? 2 : 0, aside, !roomReady});
+    roomReady = true;
+    scene.picture(tv, kTv + V3{0, 0, .031f}, {kTvW / 2, 0, 0}, {0, kTvH / 2, 0}, Scene::Screen);
+    drawPictures();
+    scene.end();
+  }
+
+  // After the middle one is on its way. While you sit still at the TV the room to the
+  // sides needs few pictures, and during a fullscreen app next to none.
+  void drawSides() {
+    bool any = false;
+    for (int k : {-1, 1}) {
+      Side& s = side[k > 0];
+      if (!s.win || !s.w) continue;
+      WindowId id = shownOn(k);
+      GLuint app = id ? wl.texture(id) : 0;
+      double rest = app || !modes.settled() || modes.mode() == Mode::Walk ? 0 : modes.mode() == Mode::Focus ? .05 : 30;
+      if (s.had != id || !shots.empty()) rest = 0;
+      if (now() - s.drawn < rest) continue;
+      GLuint tv = app ? 0 : tvPicture().id;
+      s.drawn = now() + (k > 0 && rest == .05 ? .025 : 0), s.had = id;
+      SDL_GL_MakeCurrent(s.win, gl), any = true;
+      if (app) r.blitFit(app, opt.tvW, opt.tvH, s.w, s.h), wl.frameDone(id, ms());
+      else drawRoom(k, s.w, s.h, tv);
+      for (auto& p : shots) savePng(p.substr(0, p.rfind('.')) + (k < 0 ? "-left.png" : "-right.png"), s.w, s.h);
+      SDL_GL_SetSwapInterval(0);
+      SDL_GL_SwapWindow(s.win);
+    }
+    if (any) SDL_GL_MakeCurrent(win, gl), wl.flush();
   }
 
   static float clockHour() {
@@ -1395,7 +1561,7 @@ class Cabin {
     }
     if (auto p = prompt(); !p.empty()) line(p, float(h) * .86f);
     if (modes.mode() == Mode::Focus && modes.blend() <= 1.f && !bazaar.isOpen())
-      line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+1-5]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+1-5]  switch     [Super]  search", float(h) - 46 * s);
+      line(opt.bareF ? "[Ctrl+Esc]  leave      [F]   fullscreen     [Ctrl+1-5]  switch" : "[Ctrl+Esc]  leave     [Super+F]  fullscreen     [Ctrl+1-5]  switch" + std::string(side[0].win || side[1].win ? "     [Super+←→]  move" : "") + "     [Super]  search", float(h) - 46 * s);
     std::erase_if(toasts, [](auto& t) { return now() >= t.until; });
     bazaar.draw(r, w, h);
     float y = 24 * s;
@@ -1499,7 +1665,7 @@ class Cabin {
     SDL_GetDisplayBounds(SDL_GetDisplayForWindow(win), &at);
     std::ostringstream o;
     o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " waiting=" << table.waiting.size()
-      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " at=" << at.x << "," << at.y << " title=" << i.title;
+      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " left=" << table.on(-1) + 1 << " right=" << table.on(1) + 1 << " keys=" << table.at << " at=" << at.x << "," << at.y << " title=" << i.title;
     return o.str();
   }
   void runScript() {
@@ -1559,6 +1725,8 @@ class Cabin {
         arg >> x >> y;
         if (panelOpen()) hover(x * float(w), y * float(h));
         else pointer(x * float(w), y * float(h));
+      } else if (cmd == "monitor") {  // the pointer goes to -1, 0 or 1
+        over = std::stoi(rest);
       } else if (cmd == "rel") {
         float x, y;
         arg >> x >> y;
@@ -1619,12 +1787,13 @@ int main(int argc, char** argv) {
     bool more = i + 1 < argc, ok = true;
     if (a == "--fullscreen") o.fullscreen = true;
     else if (a == "--bare-f") o.bareF = true;
+    else if (a == "--sides") o.sides = true;
     else if (a == "--tv" && more) ok = size(argv[++i], &o.tvW, &o.tvH);
     else if (a == "--window" && more) ok = size(argv[++i], &o.w, &o.h);
     else if (a == "--script" && more) o.script = argv[++i];
     else ok = false;
     if (!ok) {
-      std::fprintf(stderr, "usage: cabin [--fullscreen] [--tv WxH] [--window WxH] [--bare-f] [--script FILE]\n");
+      std::fprintf(stderr, "usage: cabin [--fullscreen] [--tv WxH] [--window WxH] [--bare-f] [--sides] [--script FILE]\n");
       return 2;
     }
   }

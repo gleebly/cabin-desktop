@@ -2,11 +2,9 @@
 // and KWin left alone puts a new window wherever the pointer happens to be.
 #pragma once
 
-struct wl_display;
-
 namespace cabin {
 
 // Left top corner of the primary monitor, or false if the host does not tell.
-bool primaryMonitor(wl_display* host, int* x, int* y);
+bool primaryMonitor(int* x, int* y);
 
 }  // namespace cabin

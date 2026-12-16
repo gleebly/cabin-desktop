@@ -84,6 +84,35 @@ int main() {
   CHECK(matchScore("browse", "Firefox", "Browse the web") > 0 && matchScore("b", "Firefox", "Browse the web") == 0);
   CHECK(matchScore("firefox", "Firefox", "") > matchScore("firefox", "Firefox Nightly", ""));
 
+  // Side monitors
+  {
+    SlotTable t;
+    auto app = [](const char* n, uint32_t w) { AppCase c; c.name = n; c.window = w; return c; };
+    for (uint32_t i = 0; i < 3; ++i) t.place(app("a", i + 1)), t.show(int(i));
+    CHECK(!t.move(-1) && t.active == 2);  // no side monitors: nowhere to go
+    t.sides = {true, true};
+    CHECK(t.move(-1) && t.on(-1) == 2 && t.at == -1 && t.typing() == 2);  // the keyboard goes along
+    CHECK(t.active == 1);                                                 // and the TV shows the next app
+    CHECK(!t.move(-1));                                                   // there is nothing further left
+    CHECK(t.move(1) && t.active == 2 && t.on(-1) < 0 && t.at == 0);       // back to the TV
+    CHECK(t.move(1) && t.on(1) == 2 && t.active == 1);
+    CHECK(t.show(0) && t.active == 0 && t.at == 0 && t.on(1) == 2);       // switching leaves the sides alone
+    CHECK(t.move(1) && t.on(1) == 0 && t.active == 2);                    // onto a taken side: they swap
+    CHECK(t.show(0) && t.at == 1 && t.active == 2);                       // picking an app on a side goes to it there
+    CHECK(t.screenOf(0) == 1 && t.screenOf(2) == 0 && t.screenOf(1) == SlotTable::kHidden);
+    t.remove(0);
+    CHECK(t.on(1) < 0 && t.at == 0 && t.active == 2);                     // closed: that side shows the room again
+    t.show(1), t.move(-1), t.remove(2);
+    CHECK(t.active < 0 && t.on(-1) == 1 && t.at == -1 && t.typing() == 1);  // the TV may be empty while a side is not
+    t.setSides({false, true});
+    CHECK(t.on(-1) < 0 && t.active == 1 && t.at == 0);                    // monitor unplugged: its app comes back
+    t.remove(1);
+    CHECK(t.typing() < 0 && t.at == 0);
+    for (uint32_t i = 0; i < 6; ++i) t.place(app("b", i + 1));
+    t.show(0), t.move(1), t.remove(0);
+    CHECK(t.slots[0] && t.on(1) < 0);  // a waiting app moves into the slot, not onto the monitor
+  }
+
   std::printf("%d checks, %d failed\n", checks, fails);
   return fails != 0;
 }

@@ -25,6 +25,9 @@ class Scene {
     GLuint tv;
     float hour;     // 0 to 24, decides sun and sky
     float seconds;  // for clouds and leaves
+    int screen = 0;   // 0 to 2; each keeps its own picture for reflections
+    float turn = 0;   // monitors to the side: same eyes, rotated by this much to the right
+    bool first = true;  // the first view of this frame also brings light and shadows up to date
   };
   void begin(const View& v);
   enum Look { Lit, Glow, Screen };
@@ -50,16 +53,18 @@ class Scene {
   int giNow_ = 0, giRound_ = 0, boxes_ = 0;
   bool dirty_ = true;
   float litHour_ = -99;
-  int w_ = 0, h_ = 0, samples_ = 0;
   static constexpr int kGlowLevels = 6;
-  GLuint msFbo_ = 0, msColor_ = 0, msDepth_ = 0, fbo_ = 0, color_ = 0, depthTex_ = 0;
-  GLuint half_[2] = {}, halfFbo_[2] = {}, glow_[kGlowLevels] = {}, glowFbo_[kGlowLevels] = {};
-  GLuint mirror_ = 0, soft_ = 0, mirTex_[2] = {}, mirFbo_[2] = {};
+  struct Target {  // what one monitor is drawn into
+    int w = 0, h = 0, samples = 0, levels = 1;
+    GLuint msFbo = 0, msColor = 0, msDepth = 0, fbo = 0, color = 0, depth = 0;
+    GLuint half[2] = {}, halfFbo[2] = {}, glow[kGlowLevels] = {}, glowFbo[kGlowLevels] = {}, mir[2] = {}, mirFbo[2] = {};
+    float was[16] = {};  // vp of its last frame, all zero if there is none
+  } targets_[3];
+  Target* t_ = targets_;
+  GLuint mirror_ = 0, soft_ = 0;
   GLint uSoftStep_ = 0;
   V3 fire_;  // its light without the flicker
-  int levels_ = 1;
   GLint uPic_[6], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_;
-  View view_{};
 
   struct alignas(16) Frame {  // std140, mirrored in the shaders
     float vp[16], sunM[16], lampM[kLamps][16];
@@ -69,7 +74,7 @@ class Scene {
     float sky[4];   // day, dusk, night, exposure
     float misc[4];  // seconds, simple, width, height
     float tv[4], tvSize[4];
-    float was[16];  // vp of the frame before, all zero if there is none
+    float was[16];  // Target::was
   } f_{};
 };
 

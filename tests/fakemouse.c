@@ -1,5 +1,5 @@
 // Moves the pointer of a test KWin from outside, as hardware would:
-//   fakemouse abs X Y | rel DX DY | wait MS ...
+//   fakemouse abs X Y | rel DX DY | click | down | up | wait MS ...
 // "abs" is what a virtual machine's tablet sends, "rel" an ordinary mouse.
 // KWin must run with KWIN_WAYLAND_NO_PERMISSION_CHECKS=1.
 #include <stdio.h>
@@ -29,6 +29,15 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "wait") && i + 1 < argc) {
       usleep((useconds_t)atoi(argv[i + 1]) * 1000);
       i += 2;
+      continue;
+    }
+    int click = !strcmp(argv[i], "click");
+    if (click || !strcmp(argv[i], "down") || !strcmp(argv[i], "up")) {
+      if (strcmp(argv[i], "up")) org_kde_kwin_fake_input_button(in, 0x110, 1);
+      if (strcmp(argv[i], "down")) org_kde_kwin_fake_input_button(in, 0x110, 0);
+      wl_display_roundtrip(dpy);
+      usleep(15000);
+      ++i;
       continue;
     }
     if (i + 2 >= argc) return 1;

@@ -22,6 +22,7 @@ if [ -z "${CABIN_INNER:-}" ]; then
 
   # KWin gets its own settings: your screens, keyboard and mouse as set up in
   # Plasma, but no hot corners or effects over the room.
+  # Cabin has a window on each monitor and may pass the keyboard between them.
   from=${XDG_CONFIG_HOME:-$HOME/.config}
   conf=$XDG_RUNTIME_DIR/cabin-kwin
   mkdir -p "$conf"
@@ -35,6 +36,7 @@ BorderActivate=9
 screenedgeEnabled=false
 [Windows]
 Placement=Maximizing
+FocusStealingPreventionLevel=0
 K
   [ -n "${XDG_CONFIG_HOME:-}" ] && export CABIN_CONFIG_HOME="$XDG_CONFIG_HOME"
   export CABIN_INNER=1 XDG_CONFIG_HOME="$conf" XDG_CURRENT_DESKTOP=Cabin XDG_SESSION_TYPE=wayland

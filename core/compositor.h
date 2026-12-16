@@ -63,8 +63,11 @@ class Compositor {
   // Keyboard focus; 0 releases all held keys and takes input away from clients.
   void focus(WindowId);
   void setLocks(bool caps, bool num, uint32_t layout);
-  void pointerMotion(double x, double y, uint32_t ms);
+  // The pointer may be over another window than the one with the keyboard, when more
+  // than one is on display. While a button is held it stays with the window it was pressed on.
+  void pointerMotion(WindowId, double x, double y, uint32_t ms);
   void pointerLeave();
+  bool dragging() const;  // something is being dragged, which may be dropped on another window
   // Raw mouse motion, sent alongside pointerMotion. While the pointer is locked
   // it is all the app gets, and the host should hide and pin its own cursor.
   void pointerRelative(double dx, double dy, uint32_t ms);
