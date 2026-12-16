@@ -6,6 +6,7 @@
 #include "modes.h"
 #include "search.h"
 #include "slots.h"
+#include "words.h"
 
 using namespace cabin;
 static int fails = 0, checks = 0;
@@ -107,31 +108,31 @@ int main() {
 
   // Side monitors
   {
-    SlotTable t;
-    auto app = [](const char* n, uint32_t w) { AppCase c; c.name = n; c.window = w; return c; };
-    for (uint32_t i = 0; i < 3; ++i) t.place(app("a", i + 1)), t.show(int(i));
-    CHECK(!t.move(-1) && t.active == 2);  // no side monitors: nowhere to go
-    t.sides = {true, true};
-    CHECK(t.move(-1) && t.on(-1) == 2 && t.at == -1 && t.typing() == 2);  // the keyboard goes along
-    CHECK(t.active == 1);                                                 // and the TV shows the next app
-    CHECK(!t.move(-1));                                                   // there is nothing further left
-    CHECK(t.move(1) && t.active == 2 && t.on(-1) < 0 && t.at == 0);       // back to the TV
-    CHECK(t.move(1) && t.on(1) == 2 && t.active == 1);
-    CHECK(t.show(0) && t.active == 0 && t.at == 0 && t.on(1) == 2);       // switching leaves the sides alone
-    CHECK(t.move(1) && t.on(1) == 0 && t.active == 2);                    // onto a taken side: they swap
-    CHECK(t.show(0) && t.at == 1 && t.active == 2);                       // picking an app on a side goes to it there
-    CHECK(t.screenOf(0) == 1 && t.screenOf(2) == 0 && t.screenOf(1) == SlotTable::kHidden);
-    t.remove(0);
-    CHECK(t.on(1) < 0 && t.at == 0 && t.active == 2);                     // closed: that side shows the room again
-    t.show(1), t.move(-1), t.remove(2);
-    CHECK(t.active < 0 && t.on(-1) == 1 && t.at == -1 && t.typing() == 1);  // the TV may be empty while a side is not
-    t.setSides({false, true});
-    CHECK(t.on(-1) < 0 && t.active == 1 && t.at == 0);                    // monitor unplugged: its app comes back
-    t.remove(1);
-    CHECK(t.typing() < 0 && t.at == 0);
-    for (uint32_t i = 0; i < SlotTable::kPlaces + 1; ++i) t.place(app("b", i + 1));
-    t.show(0), t.move(1), t.remove(0);
-    CHECK(t.slots[0] && t.on(1) < 0);  // the one from the pile moves into the place, not onto the monitor
+    SlotTable st;
+    auto appWin = [](const char* n, uint32_t w) { AppCase c; c.name = n; c.window = w; return c; };
+    for (uint32_t i = 0; i < 3; ++i) st.place(appWin("a", i + 1)), st.show(int(i));
+    CHECK(!st.move(-1) && st.active == 2);  // no side monitors: nowhere to go
+    st.sides = {true, true};
+    CHECK(st.move(-1) && st.on(-1) == 2 && st.at == -1 && st.typing() == 2);  // the keyboard goes along
+    CHECK(st.active == 1);                                                    // and the TV shows the next app
+    CHECK(!st.move(-1));                                                      // there is nothing further left
+    CHECK(st.move(1) && st.active == 2 && st.on(-1) < 0 && st.at == 0);       // back to the TV
+    CHECK(st.move(1) && st.on(1) == 2 && st.active == 1);
+    CHECK(st.show(0) && st.active == 0 && st.at == 0 && st.on(1) == 2);       // switching leaves the sides alone
+    CHECK(st.move(1) && st.on(1) == 0 && st.active == 2);                     // onto a taken side: they swap
+    CHECK(st.show(0) && st.at == 1 && st.active == 2);                        // picking an app on a side goes to it there
+    CHECK(st.screenOf(0) == 1 && st.screenOf(2) == 0 && st.screenOf(1) == SlotTable::kHidden);
+    st.remove(0);
+    CHECK(st.on(1) < 0 && st.at == 0 && st.active == 2);                      // closed: that side shows the room again
+    st.show(1), st.move(-1), st.remove(2);
+    CHECK(st.active < 0 && st.on(-1) == 1 && st.at == -1 && st.typing() == 1);  // the TV may be empty while a side is not
+    st.setSides({false, true});
+    CHECK(st.on(-1) < 0 && st.active == 1 && st.at == 0);                     // monitor unplugged: its app comes back
+    st.remove(1);
+    CHECK(st.typing() < 0 && st.at == 0);
+    for (uint32_t i = 0; i < SlotTable::kPlaces + 1; ++i) st.place(appWin("b", i + 1));
+    st.show(0), st.move(1), st.remove(0);
+    CHECK(st.slots[0] && st.on(1) < 0);  // the one from the pile moves into the place, not onto the monitor
   }
 
   // Links to YouTube
@@ -154,14 +155,38 @@ int main() {
     int gestures = 0;
     bool busy = false;
     for (int i = 1; i < 60 * 600; ++i) {
-      double t = 100 + i / 60.;
+      double sec = 100 + i / 60.;
       bool near = i / 300 % 4 == 1;  // comes for five seconds out of twenty, also in the middle of a gesture
-      const KeeperPose& p = k.at(t, near ? V3{4.8f, 1.65f, -1} : V3{-1, 1.65f, 1});
+      const KeeperPose& p = k.at(sec, near ? V3{4.8f, 1.65f, -1} : V3{-1, 1.65f, 1});
       for (int j = 0; j < 16; ++j) if (j != 3) most = std::max(most, std::fabs((&p.yaw)[j] - (&was.yaw)[j]));  // 3: blinking is quick
       if (near && i % 300 > 100 && i % 300 < 140) waved = std::max(waved, p.right.raise);
       gestures += k.busy() && !busy, busy = k.busy(), was = p;
     }
     CHECK(most < .14f && waved > 1 && gestures > 60);
+  }
+
+  {  // what other programs send us
+    CHECK(plainText("<b>Hi</b> you<br/>there") == "Hi youthere");
+    CHECK(plainText("a &lt; b &gt; c") == "a < b > c" && plainText("I <3 you, 1 < 2 > 0") == "I <3 you, 1 < 2 > 0" && plainText("a <b") == "a <b");
+    CHECK(plainText("Tom &amp; Jerry &amp; co &amp;lt; &nbsp; &;") == "Tom & Jerry & co &lt; &nbsp; &;");
+    CHECK(plainText("&#39;x&#x27; &#8364; &#0; &#xZ; &#99999999;") == "'x' € &#0; &#xZ;  ");
+    CHECK(plainText("a\nb\tc") == "a b c" && plainText("") == "" && plainText("&") == "&");
+    CHECK(shorten("short", 140) == "short" && shorten(std::string(100, 'a') + std::string("é") + std::string(60, 'b'), 104) == std::string(100, 'a') + "...");
+
+    std::string msg = R"({"data":{"playlist_entry_id":7},"request_id":3,"error":"success"})";
+    CHECK(jsonField(msg, "playlist_entry_id") == "7" && jsonField(msg, "request_id") == "3" && jsonField(msg, "error") == "success" && jsonField(msg, "data") == "" && jsonField(msg, "event") == "");
+    msg = R"({"name":"x\",\"event\":\"end-file", "event" : "property-change","data":null,"t":-1.5e3})";
+    CHECK(jsonField(msg, "event") == "property-change" && jsonField(msg, "name") == "x\",\"event\":\"end-file" && jsonField(msg, "data") == "null" && jsonField(msg, "t") == "-1.5e3");
+    CHECK(jsonField(R"({"a":"event","event":"b"})", "event") == "b" && jsonField(R"({"a":"caf\u00e9"})", "a") == "café");
+    for (const char* s : {"", "{", "\"", "\"a", "\"a\"", "\"a\":", "{\"a\":\"", "{\"a\":\"\\", "{\"a\":\"\\u", "{\"a\":\"\\u12"}) jsonField(s, "a");  // cut off anywhere
+
+    CHECK(songId("aqz-KE-bpKQ") && songId("___________") && !songId("") && !songId("aqz-KE-bpK") && !songId("aqz-KE-bpKQx") && !songId("../../../ab") && !songId("aqz\"KE-bpKQ"));
+    CHECK(errorText("error:") == "" && errorText("error: no space") == "no space" && errorText("error:x") == "x" && errorText("warning: x") == "");
+
+    auto show = [](const char* s) { std::string o; for (auto& p : keyPieces(s)) o += p.key ? "{" + p.s + "}" : p.s + "|"; return o; };
+    CHECK(show("[E]  Use TV     [F]  Full") == "{E}  Use TV     |{F}  Full|" && show("Click") == "Click|" && show("") == "");
+    CHECK(show("[E]  Show a [very long name of a window] here") == "{E}  Show a [very long name of a window] here|" && show("[E] Show a [b") == "{E} Show a [b|" && show("[X]") == "{X}" && show("[]a]") == "[]a]|");
+    CHECK(letterOf('q', 4) == 'q' && letterOf(0x444, 15) == 'l' && letterOf(0x444, 40) == 0x444 && letterOf('/', 56) == '/');
   }
 
   std::printf("%d checks, %d failed\n", checks, fails);

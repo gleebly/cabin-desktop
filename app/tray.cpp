@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 
 namespace cabin {
 namespace {
@@ -15,7 +16,12 @@ struct Call {  // what an asynchronous reply refers to
   Tray* tray;
   std::string owner, path;
 };
-void freeCall(void* p) { delete static_cast<Call*>(p); }
+// What a reply refers to lives as long as the wait for it, also if no answer ever comes.
+template <class T> void keepFor(sd_bus_slot* s) {
+  sd_bus_slot_set_destroy_callback(s, [](void* p) { delete static_cast<T*>(p); });
+  sd_bus_slot_set_floating(s, 1);
+  sd_bus_slot_unref(s);
+}
 
 std::string readStr(sd_bus_message* m, char type) {
   const char* s = "";
@@ -40,7 +46,7 @@ struct Tray::Impl {
       TrayItem i;
       i.owner = owner, i.path = path;
       i.serial = ++t->serial_;
-      t->items_.push_back(i);
+      t->items_.push_back(i), t->sort();
       t->refresh(owner, path);
       std::string id = owner + path;
       sd_bus_emit_signal(t->bus_, "/StatusNotifierWatcher", kWatcher, "StatusNotifierItemRegistered", "s", id.c_str());
@@ -118,6 +124,7 @@ struct Tray::Impl {
       sd_bus_message_exit_container(m);
     }
     i->serial = ++c->tray->serial_;
+    c->tray->sort();
     return 0;
   }
   static int activated(sd_bus_message* m, void* d, sd_bus_error*) {
@@ -200,7 +207,7 @@ struct MediaCall {
   }
 };
 struct StatusCall {
-  MediaCall* m;
+  std::shared_ptr<MediaCall> m;
   std::string name;
 };
 int Tray::Impl::gotStatus(sd_bus_message* m, void* d, sd_bus_error*) {
@@ -208,29 +215,22 @@ int Tray::Impl::gotStatus(sd_bus_message* m, void* d, sd_bus_error*) {
   const char* st = "";
   if (!sd_bus_message_is_method_error(m, nullptr)) sd_bus_message_read(m, "v", "s", &st);
   if (!s->m->sent && !strcmp(st, "Playing")) s->m->send(s->name);
-  if (--s->m->open == 0) {
-    if (!s->m->sent && !s->m->first.empty()) s->m->send(s->m->first);
-    delete s->m;
-  }
-  delete s;
+  if (--s->m->open == 0 && !s->m->sent) s->m->send(s->m->first);
   return 0;
 }
 int Tray::Impl::gotNames(sd_bus_message* m, void* d, sd_bus_error*) {
-  auto* mc = static_cast<MediaCall*>(d);
-  std::vector<std::string> players;
-  if (!sd_bus_message_is_method_error(m, nullptr) && sd_bus_message_enter_container(m, 'a', "s") > 0)
-    for (const char* n; sd_bus_message_read(m, "s", &n) > 0;)
-      if (!strncmp(n, "org.mpris.MediaPlayer2.", 23)) players.push_back(n);
-  if (!players.empty()) mc->first = players[0];
-  mc->open = 1;  // held until the loop is done
-  for (auto& p : players) {
-    auto* sc = new StatusCall{mc, p};
+  auto& mc = static_cast<StatusCall*>(d)->m;
+  if (sd_bus_message_is_method_error(m, nullptr) || sd_bus_message_enter_container(m, 'a', "s") <= 0) return 0;
+  for (const char* n; sd_bus_message_read(m, "s", &n) > 0;) {
+    if (strncmp(n, "org.mpris.MediaPlayer2.", 23)) continue;
+    if (mc->first.empty()) mc->first = n;
+    sd_bus_slot* s = nullptr;
+    auto* c = new StatusCall{mc, n};
+    if (sd_bus_call_method_async(mc->bus, &s, n, "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", gotStatus, c, "ss",
+                                 "org.mpris.MediaPlayer2.Player", "PlaybackStatus") < 0) { delete c; continue; }
+    keepFor<StatusCall>(s);
     ++mc->open;
-    if (sd_bus_call_method_async(mc->bus, nullptr, p.c_str(), "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "Get", gotStatus, sc, "ss",
-                                 "org.mpris.MediaPlayer2.Player", "PlaybackStatus") < 0)
-      --mc->open, delete sc;
   }
-  if (--mc->open == 0) delete mc;
   return 0;
 }
 
@@ -261,6 +261,8 @@ void Tray::poll() {
 }
 Tray::~Tray() { sd_bus_flush_close_unref(bus_); }
 
+void Tray::sort() { std::stable_partition(items_.begin(), items_.end(), [](auto& i) { return !i.passive; }); }
+size_t Tray::shown() const { return size_t(std::count_if(items_.begin(), items_.end(), [](auto& i) { return !i.passive; })); }
 TrayItem* Tray::find(const std::string& o, const std::string& p) {
   for (auto& i : items_) if (i.owner == o && i.path == p) return &i;
   return nullptr;
@@ -269,9 +271,7 @@ void Tray::refresh(const std::string& o, const std::string& p) {
   sd_bus_slot* s = nullptr;
   auto* c = new Call{this, o, p};
   if (sd_bus_call_method_async(bus_, &s, o.c_str(), p.c_str(), "org.freedesktop.DBus.Properties", "GetAll", Impl::gotProps, c, "s", kItem) < 0) { delete c; return; }
-  sd_bus_slot_set_destroy_callback(s, freeCall);
-  sd_bus_slot_set_floating(s, 1);
-  sd_bus_slot_unref(s);
+  keepFor<Call>(s);
 }
 void Tray::activate(size_t n) {
   if (n >= items_.size()) return;
@@ -280,9 +280,7 @@ void Tray::activate(size_t n) {
   sd_bus_slot* s = nullptr;
   auto* c = new Call{this, i.owner, i.path};
   if (sd_bus_call_method_async(bus_, &s, i.owner.c_str(), i.path.c_str(), kItem, "Activate", Impl::activated, c, "ii", 0, 0) < 0) { delete c; return; }
-  sd_bus_slot_set_destroy_callback(s, freeCall);
-  sd_bus_slot_set_floating(s, 1);
-  sd_bus_slot_unref(s);
+  keepFor<Call>(s);
 }
 void Tray::openMenu(size_t n) {
   if (n >= items_.size() || items_[n].menu.empty()) return;
@@ -292,17 +290,17 @@ void Tray::openMenu(size_t n) {
   sd_bus_slot* s = nullptr;
   auto* c = new Call{this, i.owner, i.path};
   if (sd_bus_call_method_async(bus_, &s, i.owner.c_str(), i.menu.c_str(), kMenu, "GetLayout", Impl::gotMenu, c, "iias", 0, -1, 0) < 0) { delete c; return; }
-  sd_bus_slot_set_destroy_callback(s, freeCall);
-  sd_bus_slot_set_floating(s, 1);
-  sd_bus_slot_unref(s);
+  keepFor<Call>(s);
 }
 void Tray::pickMenu(const std::string& owner, const std::string& menu, int32_t entry) {
   sd_bus_call_method_async(bus_, nullptr, owner.c_str(), menu.c_str(), kMenu, "Event", nullptr, nullptr, "isvu", entry, "clicked", "i", 0, 0u);
 }
 void Tray::media(const std::string& method) {
   if (!bus_) return;
-  auto* m = new MediaCall{bus_, method, ""};
-  if (sd_bus_call_method_async(bus_, nullptr, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", Impl::gotNames, m, "") < 0) delete m;
+  sd_bus_slot* s = nullptr;
+  auto* c = new StatusCall{std::make_shared<MediaCall>(MediaCall{bus_, method, ""}), ""};
+  if (sd_bus_call_method_async(bus_, &s, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", Impl::gotNames, c, "") < 0) { delete c; return; }
+  keepFor<StatusCall>(s);
 }
 
 }  // namespace cabin

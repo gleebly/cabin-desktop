@@ -31,7 +31,8 @@ class Tray {
   ~Tray();
   bool init();  // false when another desktop already runs the tray
   void poll();
-  const std::vector<TrayItem>& items() const { return items_; }
+  const std::vector<TrayItem>& items() const { return items_; }  // those that want to be seen come first
+  size_t shown() const;                                          // that many
   void activate(size_t i);  // like a left click; apps without one get their menu
   void openMenu(size_t i);  // answers through onMenu
   void pickMenu(const std::string& owner, const std::string& menu, int32_t entry);
@@ -42,6 +43,7 @@ class Tray {
   struct Impl;  // bus callbacks
 
  private:
+  void sort();
   TrayItem* find(const std::string& owner, const std::string& path);
   void refresh(const std::string& owner, const std::string& path);
   sd_bus* bus_ = nullptr;

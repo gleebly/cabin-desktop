@@ -58,7 +58,7 @@ class Scene {
   GLuint sunTex_ = 0, lampTex_ = 0, shadowFbo_ = 0, gi_[2][3] = {};
   int giNow_ = 0, giRound_ = 0, boxes_ = 0;
   bool dirty_ = true, settling_ = true;
-  float litHour_ = -99;
+  float litHour_ = -99, lastSeconds_ = 0;
   static constexpr int kGlowLevels = 6;
   struct Target {  // what a picture is drawn into
     int w = 0, h = 0, samples = 0, levels = 1;
@@ -70,7 +70,7 @@ class Scene {
   GLuint mirror_ = 0, soft_ = 0;
   GLint uSoftStep_ = 0;
   V3 fire_;  // its light without the flicker
-  GLint uPic_[6], uPose_[2], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_, uPart_, uWhole_;
+  GLint uPic_[6], uPose_[2], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uPart_, uWhole_;
 
   struct alignas(16) Frame {  // std140, mirrored in the shaders
     float vp[16], sunM[16], lampM[kLamps][16];

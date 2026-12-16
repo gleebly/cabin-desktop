@@ -1,5 +1,6 @@
 #include "desktop.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -9,6 +10,8 @@
 #include <map>
 #include <set>
 #include <sstream>
+
+#include "search.h"
 
 namespace fs = std::filesystem;
 namespace cabin {
@@ -58,10 +61,14 @@ Shelf classify(const std::vector<std::string>& cats) {
 }  // namespace
 
 std::string findProgram(const std::string& n) {
+  auto runs = [](const std::string& p) {  // a folder may be "executable" too
+    struct stat st;
+    return !access(p.c_str(), X_OK) && !stat(p.c_str(), &st) && S_ISREG(st.st_mode);
+  };
   if (n.empty()) return "";
-  if (n.find('/') != std::string::npos) return access(n.c_str(), X_OK) ? "" : n;
+  if (n.find('/') != std::string::npos) return runs(n) ? n : "";
   for (auto& d : split(env("PATH", "/usr/local/bin:/usr/bin"), ':'))
-    if (auto p = d + "/" + n; !access(p.c_str(), X_OK)) return p;
+    if (auto p = d + "/" + n; runs(p)) return p;
   return "";
 }
 
@@ -185,7 +192,7 @@ std::vector<DesktopApp> scanDesktopApps() {
       if (parseDesktopFile(ss.str(), locale, "Cabin", &a)) apps.push_back(a);
     }
   }
-  std::sort(apps.begin(), apps.end(), [](auto& a, auto& b) { return a.name < b.name; });
+  std::sort(apps.begin(), apps.end(), [](auto& a, auto& b) { return std::pair(lower(a.name), a.name) < std::pair(lower(b.name), b.name); });
   return apps;
 }
 

@@ -41,16 +41,16 @@ liked() {  # LM or LL; from the first browser that is signed in
 }
 
 cover() {
-  local id=$1 tmp k=1
+  local id=$1 k=1  # tmp is not local: it is needed on the way out
   [[ $id =~ ^[A-Za-z0-9_-]{11}$ ]] || return
   if [[ ! -s $folder/$id.png ]]; then
-    tmp=$(mktemp -d) || return
+    tmp=$(mktemp -d "$folder/.new-XXXXXX") || return  # in there, so that the cover appears all at once
+    trap 'rm -rf "$tmp"' EXIT  # this runs in a process of its own, which Cabin may stop
     # The large picture is not there for every song; the small one has black bars above and below.
     curl -fsS --max-time 20 -o "$tmp/in" "https://i.ytimg.com/vi/$id/maxresdefault.jpg" 2>/dev/null ||
       { k=3/4; curl -fsS --max-time 20 -o "$tmp/in" "https://i.ytimg.com/vi/$id/hqdefault.jpg" 2>/dev/null; } &&
-      ffmpeg -nostdin -loglevel error -y -i "$tmp/in" -vf "crop=ih*$k:ih*$k,scale=256:256:flags=area" -frames:v 1 "$tmp/out.png" </dev/null 2>/dev/null &&
+      ffmpeg -nostdin -loglevel error -y -i "$tmp/in" -vf "crop='min(iw,ih*$k)':'min(iw,ih*$k)',scale=256:256:flags=area" -frames:v 1 "$tmp/out.png" </dev/null 2>/dev/null &&
       mv "$tmp/out.png" "$folder/$id.png"
-    rm -rf "$tmp"
   fi
   [[ -s $folder/$id.png ]] && echo "$id"
 }
@@ -79,6 +79,7 @@ case ${1:-} in
     if [[ -n $out ]]; then printf '%s\n' "$out"
     else printf 'error\t%s\n' "$(grep -m1 '^ERROR' "$err" | sed -E 's/^ERROR: (\[[^]]*\] )?//' | cut -c1-200)"; fi ;;
   stream)
+    [[ ${2:-} =~ ^[A-Za-z0-9_-]{11}$ ]] || exit 2
     yt-dlp --no-warnings --no-playlist -f bestaudio/best --print $'%(url)s\t%(available_at|0)s' -- "https://www.youtube.com/watch?v=$2" 2>/dev/null | head -1 ;;
   covers)
     folder=$2; shift 2

@@ -18,6 +18,7 @@
 
 #include "desktop.h"
 #include "link.h"
+#include "words.h"
 
 extern char** environ;
 
@@ -47,16 +48,6 @@ std::string clock(double secs) {
   return b;
 }
 std::string songs(size_t n) { return std::to_string(n) + (n == 1 ? " song" : " songs"); }
-// The value of a key in one of mpv's messages. Quotes inside strings are escaped there, so
-// "key": can only be a key.
-std::string field(const std::string& line, const std::string& key) {
-  size_t a = line.find("\"" + key + "\":");
-  if (a == std::string::npos) return "";
-  a = std::min(line.size(), line.find_first_not_of(' ', a + key.size() + 3));
-  if (a < line.size() && line[a] == '"') return line.substr(a + 1, line.find('"', a + 1) - a - 1);
-  return line.substr(a, line.find_first_of(",}", a) - a);
-}
-
 bool playable(const std::string& url) {  // the address of a sound, safe to put in a message to mpv
   return url.starts_with("https://") && url.find("youtube.com/watch") == std::string::npos && std::none_of(url.begin(), url.end(), [](char c) { return c <= ' ' || c == '"' || c == '\\'; });
 }
@@ -96,7 +87,7 @@ void Music::init() {
     else if (p[0] == "shuffle") shuffle_ = true;
     else if (p[0] == "repeat") repeat_ = true;
     else if (p[0] == "record" && p.size() > 3) kept_.push_back({p[1], p[2], p[3], {}});
-    else if (p[0] == "song" && p.size() > 4 && !kept_.empty()) kept_.back().songs.push_back({p[1], p[4], p[3], atoi(p[2].c_str())});
+    else if (p[0] == "song" && p.size() > 4 && !kept_.empty() && songId(p[1])) kept_.back().songs.push_back({p[1], p[4], p[3], atoi(p[2].c_str())});
   }
   std::erase_if(kept_, [](auto& r) { return r.songs.empty(); });
 }
@@ -202,13 +193,23 @@ void Music::start() {
   ::close(p[1]);
   if (!mpv_) { ::close(p[0]); return; }
   fcntl(p[0], F_SETFL, O_NONBLOCK);
-  fd_ = p[0], in_.clear();
+  fd_ = p[0], in_.clear(), out_.clear();
   send(R"("observe_property",1,"time-pos")"), send(R"("observe_property",2,"duration")"), send(R"("observe_property",3,"paused-for-cache")");
 }
 void Music::send(const std::string& command) {
   if (fd_ < 0) return;
-  std::string s = "{\"command\":[" + command + "],\"request_id\":" + std::to_string(asked_) + "}\n";
-  if (::send(fd_, s.data(), s.size(), MSG_NOSIGNAL) != ssize_t(s.size())) kill(mpv_, SIGKILL);  // it stopped listening; exited() cleans up
+  out_ += "{\"command\":[" + command + "],\"request_id\":" + std::to_string(asked_) + "}\n";
+  flush();
+}
+void Music::flush() {
+  while (fd_ >= 0 && !out_.empty()) {
+    ssize_t n = ::send(fd_, out_.data(), out_.size(), MSG_NOSIGNAL);
+    if (n > 0) { out_.erase(0, size_t(n)); continue; }
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN && out_.size() < 1 << 20) return;  // it is busy; the rest goes later
+    kill(-mpv_, SIGKILL);  // it stopped listening. A new one may start at once; exited() hears of this one
+    ::close(fd_), fd_ = -1, out_.clear();
+  }
 }
 void Music::load(bool again) {
   start();
@@ -217,7 +218,7 @@ void Music::load(bool again) {
   ++asked_, entry_ = 0;
   again_ = again || (nextId_ == s->id && nextUrl_.empty() && ahead_.fd < 0);  // looking it up counts as one
   loading_ = true, pos_ = 0, length_ = s->secs, paused_ = false;
-  direct_ = nextId_ == s->id && !nextUrl_.empty();  // an id has only letters, digits, - and _
+  direct_ = nextId_ == s->id && !nextUrl_.empty();  // songId() saw to it that an id is safe in there
   play_ = "\"loadfile\",\"" + (direct_ ? std::exchange(nextUrl_, "") : "https://www.youtube.com/watch?v=" + s->id) + "\",\"replace\"";
   startAt_ = now_ + (direct_ ? std::clamp(nextFrom_ - double(time(nullptr)) + .5, 0., 15.) : 0);
   if (direct_) nextId_.clear();
@@ -249,17 +250,17 @@ void Music::listen() {
   }
 }
 void Music::heard(const std::string& l) {
-  std::string ev = field(l, "event"), num = field(l, "playlist_entry_id");
+  std::string ev = jsonField(l, "event"), num = jsonField(l, "playlist_entry_id");
   if (ev.empty()) {
-    if (!num.empty() && field(l, "request_id") == std::to_string(asked_)) entry_ = atoi(num.c_str());
+    if (!num.empty() && jsonField(l, "request_id") == std::to_string(asked_)) entry_ = atoi(num.c_str());
   } else if (ev == "property-change") {
-    std::string n = field(l, "name"), d = field(l, "data");
+    std::string n = jsonField(l, "name"), d = jsonField(l, "data");
     if (n == "paused-for-cache") { if (entry_) loading_ = loading_ && pos_ <= 0 ? true : d == "true", dirty_ = true; }
     else if (d.empty()) return;
     else if (n == "duration") length_ = atof(d.c_str());
     else if (n == "time-pos") { pos_ = atof(d.c_str()); if (loading_ && pos_ > 0) loading_ = false, fails_ = 0, dirty_ = true; }
   } else if (ev == "end-file" && entry_ && atoi(num.c_str()) == entry_) {
-    std::string why = field(l, "reason");
+    std::string why = jsonField(l, "reason");
     if (why == "eof" || why == "error") ended(why == "error");
   }
 }
@@ -306,7 +307,7 @@ void Music::louder(int by) {
 void Music::exited(pid_t pid) {
   for (Query* q : {&find_, &fetch_, &refresh_, &ahead_}) if (q->pid == pid) q->pid = 0;  // the answer may still be in the pipe
   if (pid != mpv_ || pid <= 0) return;
-  ::close(fd_);
+  if (fd_ >= 0) ::close(fd_);
   fd_ = -1, mpv_ = 0, entry_ = 0;
   if (!has_ || paused_) return;
   setPaused(true), loading_ = false;
@@ -326,7 +327,7 @@ Music::Record Music::recordOf(const std::string& out, const std::string& url, st
   r.url = url;
   for (auto& l : split(out, '\n')) {
     auto f = split(l, '\t');
-    if (f.size() < 8) continue;
+    if (f.size() < 8 || !songId(f[1])) continue;
     std::string title = f[7];
     for (size_t i = 8; i < f.size(); ++i) title += " " + f[i];
     if (r.songs.empty()) r.id = f[0], r.title = clean(f[4]);
@@ -355,8 +356,8 @@ void Music::playLink(const std::string& link) {
 void Music::found() {
   std::string out = std::move(find_.out);
   dirty_ = true;
-  if (out.starts_with("error") || out.empty()) {
-    std::string why = out.size() > 6 ? out.substr(6, out.find('\n') - 6) : "";
+  if (out.starts_with("error\t") || out.empty()) {
+    std::string why = out.empty() ? "" : out.substr(6, out.find('\n', 6) - 6);
     results_.clear();
     trouble_ = !link_ ? "Could not search. Is there a network connection?" : (isLiked(youtubeLink(query_).list) ? "Could not get the songs you like" : "That link did not work") + (why.empty() ? "." : ": " + why);
     if (link_ && !open_ && say) say(trouble_);
@@ -379,7 +380,7 @@ void Music::found() {
 void Music::poll(double now) {
   float dt = float(std::clamp(now - now_, 0., .1));
   now_ = now;
-  listen();
+  listen(), flush();
   if (!play_.empty() && now >= startAt_) send(std::exchange(play_, ""));
   // The platter takes a moment to get going and to stop; the arm moves over first.
   speed_ = std::clamp(speed_ + (playing() ? dt : -dt) * 4, 0.f, 3.49f);  // 33 1/3 rounds a minute
@@ -402,7 +403,7 @@ void Music::poll(double now) {
     for (auto& l : split(fetch_.out, '\n')) got.insert(l);
     for (auto& id : fetching_)
       if (!got.count(id)) failed_.insert(id);
-      else if (auto it = pics_.find(id); it != pics_.end()) it->second.real = false, glDeleteTextures(1, &it->second.tex.id), pics_.erase(it);
+      else pics_.drop(id);  // painted again, now with the cover
     discOf_.clear(), dirty_ = true;
   }
   if (!wanted_.empty() && fetch_.fd < 0) {
@@ -548,17 +549,13 @@ void Music::wheel(int dy) {
 // ---- drawing --------------------------------------------------------------------------
 
 Renderer::Tex Music::cover(Renderer& r, const Song& s) {
-  if (auto it = pics_.find(s.id); it != pics_.end()) return it->second.tex;
-  if (pics_.size() > 150) {
-    for (auto& [k, p] : pics_) glDeleteTextures(1, &p.tex.id);
-    pics_.clear();
-  }
-  Pic& p = pics_[s.id];
+  if (Tex* t = pics_.find(s.id)) return *t;
+  Tex& t = pics_.add(s.id);
   std::string file = coverFile(s.id);
-  p.real = !access(file.c_str(), R_OK);
-  if (!p.real && s.id.size() == 11 && !failed_.count(s.id) && wanted_.size() < 60 && std::find(fetching_.begin(), fetching_.end(), s.id) == fetching_.end()) wanted_.push_back(s.id);
-  r.paint(p.tex, 256, 256, [&](cairo_t* c) { square(c, p.real ? file : "", s, 256); });
-  return p.tex;
+  bool real = songId(s.id) && !access(file.c_str(), R_OK);
+  if (!real && songId(s.id) && !failed_.count(s.id) && wanted_.size() < 60 && std::find(fetching_.begin(), fetching_.end(), s.id) == fetching_.end()) wanted_.push_back(s.id);
+  r.paint(t, 256, 256, [&](cairo_t* c) { square(c, real ? file : "", s, 256); });
+  return t;
 }
 Renderer::Tex Music::disc(Renderer& r) {
   const Song* s = song();
@@ -785,7 +782,7 @@ void Music::paintAll(cairo_t* c) {
 }
 
 void Music::draw(Renderer& r, int w, int h) {
-  if (!open_) return;
+  if (!open_ || w <= 0 || h <= 0) return;
   double s = std::min(h / 860.0, w / 1220.0);
   if (s != s_) s_ = s, dirty_ = true;
   int cw = int(std::ceil(kW * s)), ch = int(std::ceil(kH * s));

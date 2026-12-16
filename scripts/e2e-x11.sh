@@ -2,6 +2,7 @@
 # Offscreen test of X11 apps, game input and the clipboard, using tests/testclient.c.
 set -eu
 cd "$(dirname "$0")/.."
+unset CABIN_SESSION CABIN_PRIVATE_BUS  # run from within Cabin, it must not act on that session
 bin=${CABIN_BIN:-build/cabin}
 tc=$PWD/build/testclient
 out=$PWD/build/e2e-x11; rm -rf "$out"; mkdir -p "$out"

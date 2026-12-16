@@ -48,6 +48,7 @@ class Compositor {
   std::string x11Display() const;
   const std::string& x11Auth() const;
   bool dmabufSupported() const;
+  dev_t gpu() const;  // the render node, 0 if unknown
 
   void dispatch();  // service clients; never blocks
   void flush();
@@ -64,6 +65,7 @@ class Compositor {
   // Keyboard focus; 0 releases all held keys and takes input away from clients.
   void focus(WindowId);
   void setLocks(bool caps, bool num, uint32_t layout);
+  void setKeymap(const std::string& text);  // the host's has changed
   // The pointer may be over another window than the one with the keyboard, when more
   // than one is on display. While a button is held it stays with the window it was pressed on.
   void pointerMotion(WindowId, double x, double y, uint32_t ms);
@@ -76,7 +78,8 @@ class Compositor {
   bool takeCursorHint(double* x, double* y);  // where the app wants the cursor after unlocking
   const Cursor& cursor() const;
   void pointerButton(uint32_t evdevButton, bool down, uint32_t ms);
-  void pointerAxis(double dx, double dy, uint32_t ms);  // wheel clicks, +y = down
+  // In wheel clicks, +y = down. A touchpad moves by parts of one; clicks: whole ones completed by this.
+  void pointerAxis(double dx, double dy, int clicksX, int clicksY, uint32_t ms);
   void key(uint32_t evdevKey, bool down, uint32_t ms);
   // For the desktop itself: the app that copied last writes its text into fd, which is
   // closed afterwards. False if nothing copied is text; fd is closed then too.

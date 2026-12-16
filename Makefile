@@ -1,4 +1,5 @@
 CXX ?= g++
+CFLAGS ?= -O2 -g
 CXXFLAGS ?= -O2 -g
 PKGS = wayland-server xkbcommon epoxy egl xcb xcb-composite xcb-res xcb-icccm xcb-xfixes
 APP_PKGS = sdl3 libjxl pangocairo libpng librsvg-2.0 wayland-client libsystemd
@@ -12,7 +13,7 @@ PH = $(PROTO:%=$(B)/%-server.h)
 PO = $(PROTO:%=$(B)/%.o) $(HOSTPROTO:%=$(B)/%.o)
 CORE = $(B)/compositor.o $(B)/xwm.o $(PO)
 FLAGS = -std=c++20 $(WARN) -Icore -Iapp -I$(B) $(shell pkg-config --cflags $(PKGS) $(APP_PKGS))
-LIBS = $(shell pkg-config --libs $(PKGS) $(APP_PKGS)) -lm
+LIBS = $(shell pkg-config --libs $(PKGS) $(APP_PKGS)) -lm -pthread
 
 all: $(B)/cabin
 $(B):
@@ -26,15 +27,15 @@ $(B)/monitors.o: $(B)/kde-output-order-v1-client.h
 $(B)/%.c: protocols/%.xml | $(B)
 	wayland-scanner private-code $< $@
 $(PO): $(B)/%.o: $(B)/%.c
-	$(CC) -O2 -c $< -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/compositor.o $(B)/xwm.o: $(B)/%.o: core/%.cpp $(PH)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
 $(B)/%.o: app/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
-$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/keeper.o $(B)/desktop.o $(B)/hostkeys.o $(B)/monitors.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/panel.o $(B)/bazaar.o $(B)/music.o $(CORE)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
+$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/keeper.o $(B)/desktop.o $(B)/hostkeys.o $(B)/monitors.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/panel.o $(B)/bazaar.o $(B)/music.o $(B)/workbench.o $(CORE)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $^ -o $@ $(LIBS)
 $(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/keeper.cpp app/mesh.cpp app/*.h | $(B)
-	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp app/keeper.cpp app/mesh.cpp -o $@
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp app/keeper.cpp app/mesh.cpp -o $@
 
 test: $(B)/test_logic
 	$(B)/test_logic

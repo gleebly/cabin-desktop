@@ -5,6 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 make -s
 export CABIN_PRIVATE_BUS=1
+unset CABIN_SESSION
 # The scope collects services the private bus starts, so none outlive Cabin.
 unit=cabin-nested-$$.scope
 trap 'systemctl --user stop "$unit" 2>/dev/null || true' EXIT

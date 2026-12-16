@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <pango/pangocairo.h>
 #include <spawn.h>
+#include <string.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -24,6 +25,10 @@ std::vector<std::string> split(const std::string& s, char by) {
 void chop(std::string& s) {  // the last character, however many bytes
   while (!s.empty() && (s.back() & 0xC0) == 0x80) s.pop_back();
   if (!s.empty()) s.pop_back();
+}
+void wipe(std::string& s) {
+  explicit_bzero(s.data(), s.size());
+  s.clear();
 }
 
 void ink(cairo_t* c, double a) { cairo_set_source_rgba(c, 1, .97, .92, a); }

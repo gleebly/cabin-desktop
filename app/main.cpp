@@ -2,9 +2,7 @@
 // renderer, the mode state machine, the coffee table and the nested compositor.
 #include <SDL3/SDL.h>
 #include <fcntl.h>
-#include <pango/pangocairo.h>
 #include <spawn.h>
-#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,6 +34,8 @@
 #include "search.h"
 #include "slots.h"
 #include "tray.h"
+#include "words.h"
+#include "workbench.h"
 
 using namespace cabin;
 extern char** environ;
@@ -61,41 +61,6 @@ enum class Hit { None, Tv, Case, Bay, Slot, Bazaar, Bench, Door, Tray, Sofa, Pat
 enum class Leave { None, Logout, Restart, Shutdown };
 struct Target { Hit kind = Hit::None; int i = 0; float t = 0; };
 
-struct Metrics {
-  float cpu = 0, ram = 0, gpu = -1;
-  unsigned long long idle0 = 0, total0 = 0;
-  std::string gpuPath;
-  std::deque<std::array<float, 3>> history;  // one a second
-  Metrics() {
-    std::error_code ec;
-    for (auto& e : std::filesystem::directory_iterator("/sys/class/drm", ec))
-      if (auto p = e.path() / "device/gpu_busy_percent"; std::filesystem::exists(p, ec)) gpuPath = p;
-  }
-  void sample() {
-    std::ifstream st("/proc/stat");
-    std::string cpuTag;
-    unsigned long long v[8] = {}, total = 0;
-    st >> cpuTag;
-    for (auto& x : v) { st >> x; total += x; }
-    unsigned long long idle = v[3] + v[4];
-    if (total > total0 && total0) cpu = 1.f - float(idle - idle0) / float(total - total0);
-    idle0 = idle, total0 = total;
-    std::ifstream mi("/proc/meminfo");
-    double all = 1, avail = 1;
-    for (std::string k, unit; mi >> k;) {
-      double n;
-      mi >> n;
-      std::getline(mi, unit);
-      if (k == "MemTotal:") all = n;
-      if (k == "MemAvailable:") { avail = n; break; }
-    }
-    ram = float(1 - avail / all);
-    if (int g; !gpuPath.empty() && std::ifstream(gpuPath) >> g) gpu = float(g) / 100;
-    history.push_back({cpu, ram, gpu});
-    if (history.size() > 90) history.pop_front();
-  }
-};
-
 class Cabin {
  public:
   struct Options {
@@ -111,13 +76,13 @@ class Cabin {
     uint64_t last = SDL_GetTicksNS();
     while (!quit) {
       uint64_t now = SDL_GetTicksNS();
-      float dt = std::min(.1f, float(now - last) / 1e9f);
+      step = std::min(.1f, float(now - last) / 1e9f);
       last = now;
       for (SDL_Event e; SDL_PollEvent(&e);) event(e);
       wl.dispatch();
       if (!opt.script.empty()) runScript();
       reap();
-      update(dt);
+      update(step);
       benchBegin();
       if (draw()) {
         for (auto& p : shots)
@@ -132,8 +97,9 @@ class Cabin {
       if (uint64_t spent = SDL_GetTicksNS() - now, tick = uint64_t(pace * 1e9); !swapped && spent < tick) SDL_DelayNS(tick - spent);
     }
     shutdown();
-    if (after == Leave::Restart) power("reboot");
-    if (after == Leave::Shutdown) power("poweroff");
+    // Asked for while the session is still there: once it ends, we may have no say any more.
+    if (after == Leave::Restart) power("reboot", true);
+    if (after == Leave::Shutdown) power("poweroff", true);
     return exitCode;
   }
 
@@ -150,6 +116,7 @@ class Cabin {
   } side[2];
   int over = 0;  // the screen with the pointer: -1, 0 or 1
   float fov = kFov;
+  float step = 0;  // seconds since the last frame
   double placeAt = 0, focusLost = 0, nextRaise = 0;
   // Drawing the room takes most of the GPU's time, so it is done at full rate only while the
   // view moves. See draw().
@@ -175,8 +142,8 @@ class Cabin {
   std::vector<std::string> iconOf;  // parallel to apps
   std::vector<int> bays[kShelves];
   int page[kShelves] = {};
-  Metrics metrics;
-  Renderer::Tex panel, idle;
+  Workbench workbench;
+  WallClock clock;
   double nextSample = 0;
   std::string root;
   struct Toast { std::string text; double until; bool always; };  // always: also over a fullscreen app
@@ -197,6 +164,7 @@ class Cabin {
   Bazaar bazaar;
   Music music;
   struct { int fd = -1; std::string text; double until = 0; std::function<void(const std::string&)> done; } pasting;
+  struct { std::string next; Query q; double until = 0; } mixer;  // see volume()
   Renderer::Tex cardDrawn;  // the search box or menu on screen, and where
   float cardX = 0, cardY = 0;
   bool panelOpen() const { return search.open || !menu.items.empty() || bazaar.isOpen() || music.isOpen(); }  // something wants the keys and the pointer
@@ -213,16 +181,16 @@ class Cabin {
   struct { std::string title; std::vector<Item> items; int sel = 0; } menu;
   Leave leaving = Leave::None, refused = Leave::None, after = Leave::None;
   double leaveBy = 0;
-  Renderer::Tex clock, graph, facts;
   KeeperIdle idler;
   Scene scene;
   Mesh moving;
-  size_t movingKey = 0;
+  size_t movingKey = 0, shapeWas = 0;
+  WindowId hadKeys = 0;  // see syncFocus()
+  uint32_t layoutWas = 0;
   int stocked = 0;
   float lift = 0, hour = -1;  // of the case looked at; fixed time of day if >= 0
   Target lifted;
   uint32_t carrying = 0;  // the case being moved to another place, by AppCase::id
-  std::string clockText;
   int w = 0, h = 0;
   Camera body{{-3.9f, 1.65f, 3.5f}, .48f, -.05f};
   bool held[SDL_SCANCODE_COUNT] = {};
@@ -331,7 +299,12 @@ class Cabin {
     return f && (f == side[0].win || f == side[1].win) ? f : win;
   }
 
+  static std::string gpuName() {
+    auto* s = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    return s ? s : "unknown";
+  }
   bool init() {
+    icons.refresh();  // goes on in the background
     SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");  // DMA-BUF import needs EGL, not GLX
     SDL_SetHint(SDL_HINT_APP_ID, "cabin-desktop");
     if (session) SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");  // the first click on another monitor counts
@@ -344,7 +317,7 @@ class Cabin {
     if (!gl) { fail(SDL_GetError()); return false; }
     SDL_GL_SetSwapInterval(1);
     placeSides();
-    std::fprintf(stderr, "cabin: GPU %s\n", glGetString(GL_RENDERER));
+    std::fprintf(stderr, "cabin: GPU %s\n", gpuName().c_str());
 
     std::error_code ec;
     root = std::filesystem::canonical("/proc/self/exe", ec).parent_path().parent_path();
@@ -381,7 +354,7 @@ class Cabin {
     hostKeys.init(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)));
     Mesh room;
     buildRoom(room);
-    std::string gpu = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    std::string gpu = gpuName();
     const char* q = getenv("CABIN_SIMPLE");
     scene.simple = q ? *q == '1' : gpu.find("llvmpipe") != std::string::npos || gpu.find("softpipe") != std::string::npos;
     if (const char* t = getenv("CABIN_HOUR")) hour = std::clamp(float(atof(t)), 0.f, 24.f);
@@ -390,11 +363,11 @@ class Cabin {
                  wl.dmabufSupported() ? "on" : "off (software copies)", hostKeys.keymap.empty() ? "from XKB_DEFAULT_*" : "from the host");
 
     if (session || privateBus) {  // nested without run.sh, the bus belongs to the host desktop
-      std::string vars = " WAYLAND_DISPLAY=" + wl.socketName() + " DISPLAY=" + wl.x11Display() + " XAUTHORITY='" + wl.x11Auth() + "' XDG_CURRENT_DESKTOP=Cabin XDG_SESSION_TYPE=wayland";
       // Portals and other services start only once they can find the TV. KWallet waits from
       // the login on to hear where that is; until then no app can read its saved passwords.
-      helper({"sh", "-c", privateBus ? "dbus-update-activation-environment" + vars
-                                     : "dbus-update-activation-environment --systemd" + vars + "; [ -x /usr/lib/pam_kwallet_init ] && /usr/lib/pam_kwallet_init; systemctl --user start cabin-session.target"});
+      helper({"sh", "-c", privateBus ? "dbus-update-activation-environment \"$@\""
+                                     : "dbus-update-activation-environment --systemd \"$@\"; [ -x /usr/lib/pam_kwallet_init ] && /usr/lib/pam_kwallet_init; systemctl --user start cabin-session.target",
+              "sh", "WAYLAND_DISPLAY=" + wl.socketName(), "DISPLAY=" + wl.x11Display(), "XAUTHORITY=" + wl.x11Auth(), "XDG_CURRENT_DESKTOP=Cabin", "XDG_SESSION_TYPE=wayland"});
       tray.init();
       tray.onMenu = [this](const TrayItem& t, std::vector<TrayMenuEntry> es) {
         std::vector<Item> m;
@@ -408,8 +381,8 @@ class Cabin {
         if (*a && session && (a == custom || !privateBus) && !access(a, X_OK)) { helpers.push_back(helper({a})); break; }
     }
     stockShelf();
-    paintClock();
-    metrics.sample(), paintPanel();
+    clock.tick();
+    workbench.watch(wl.gpu()), workbench.sample();
     if (opt.script.empty()) say("Look with the mouse or arrow keys, walk with WASD. Tap Super to find apps" + std::string(session ? ", lock or log out" : ""), 15);
     if (!opt.script.empty()) {
       std::ifstream f(opt.script);
@@ -422,17 +395,22 @@ class Cabin {
   void stockShelf() {
     shelfStamp = desktopDirsStamp();
     apps = scanDesktopApps();
-    iconOf.clear();
     for (auto& b : bays) b.clear();
-    for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i)), iconOf.push_back(icons.find(apps[i].icon));
+    for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i));
+    findIcons();
     for (int b = 0; b < kShelves; ++b) page[b] = std::min(page[b], std::max(0, (int(bays[b].size()) - 1) / kPerPage));
-    look = {}, ++stocked;
+    look = {};
+  }
+  void findIcons() {
+    iconOf.clear();
+    for (auto& a : apps) iconOf.push_back(icons.find(a.icon));
+    ++stocked;
   }
   void checkShelf() {  // apps installed or removed while we run, by the Bazaar or anything else
     if (desktopDirsStamp() == shelfStamp) return;
     std::set<std::string> had;
     for (auto& a : apps) had.insert(a.id);
-    icons.refresh();
+    icons.refresh();  // theirs appear when that is done
     stockShelf();
     if (search.open) runSearch();
     std::string fresh;
@@ -448,7 +426,7 @@ class Cabin {
       std::string s = *e, k = s.substr(0, s.find('='));
       bool drop = false;
       for (auto* d : {"WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER",
-                      "SDL_VIDEO_DRIVER", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "WAYLAND_SOCKET"})
+                      "SDL_VIDEO_DRIVER", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "WAYLAND_SOCKET", "CABIN_SESSION"})  // the last: a Cabin started in here is not the session
         drop |= k == d;
       if (!drop) env.push_back(s);
     }
@@ -593,6 +571,7 @@ class Cabin {
     int status;
     for (pid_t p; (p = waitpid(-1, &status, WNOHANG)) > 0;) {
       bazaar.exited(p, status), music.exited(p);
+      if (p == mixer.q.pid) mixer.q.pid = 0;  // the answer may still be in the pipe
       for (auto& s : table.slots) if (s && s->pid == p) s->exitedAt = now();
     }
     for (int i = 0; i < SlotTable::kSlots; ++i) {
@@ -645,13 +624,13 @@ class Cabin {
         if (!dx && !dy && !entered) break;  // some compositors repeat the position
         // Gone and back somewhere else, such as outside a virtual machine's window: that
         // is like lifting a mouse, and the view stays where it was.
-        bool lifted = !locked && now() - lastMove > .2 && std::hypot(dx * d / ww, dy * d / wh) > .05f;
+        bool jumped = !locked && now() - lastMove > .2 && std::hypot(dx * d / ww, dy * d / wh) > .05f;
         lastMove = now();
         if (panelOpen()) {
           if (over) hover(-1e4f, -1e4f);  // panels are on the middle monitor
           else hover(e.motion.x * d, e.motion.y * d);
         } else if (modes.mode() == Mode::Walk) {
-          if (!captured || lifted) break;
+          if (!captured || jumped) break;
           if (locked || !hostKeys.positionsOnly()) turn(dx * kLook, -dy * kLook);
           else steerBy(dx * d / ww, dy * d / wh, e.motion.y * d / wh);
         } else {
@@ -662,11 +641,23 @@ class Cabin {
         }
         break;
       }
-      case SDL_EVENT_MOUSE_BUTTON_DOWN:
+      case SDL_EVENT_MOUSE_BUTTON_DOWN: pointAt(e.button.windowID, e.button.x, e.button.y); [[fallthrough]];
       case SDL_EVENT_MOUSE_BUTTON_UP: button(e.button.button, e.button.down); break;
-      case SDL_EVENT_MOUSE_WHEEL: wheel(e.wheel.integer_x, -e.wheel.integer_y); break;
+      case SDL_EVENT_MOUSE_WHEEL: pointAt(e.wheel.windowID, e.wheel.mouse_x, e.wheel.mouse_y), wheel(e.wheel.x, -e.wheel.y, e.wheel.integer_x, -e.wheel.integer_y); break;
       default: break;
     }
+  }
+  // A click or the wheel on another monitor than the pointer was last seen on: it can get
+  // there without moving, when a window opens or goes under it.
+  void pointAt(SDL_WindowID id, float x, float y) {
+    int on = screenOf(id);
+    if (on == over || wl.dragging() || wl.pointerLocked()) return;
+    over = on;
+    bool locked = SDL_GetWindowRelativeMouseMode(windowOn(on));
+    lastAt = locked ? SDL_FPoint{-1, -1} : SDL_FPoint{x, y};
+    float d = SDL_GetWindowPixelDensity(windowOn(on));
+    if (panelOpen()) on ? hover(-1e4f, -1e4f) : hover(x * d, y * d);
+    else if (modes.mode() != Mode::Walk) pointer(x * d, y * d);
   }
   // A pointer that only has positions (a virtual machine's tablet) cannot be held in
   // place, so the screen itself is the range: from side to side is a bit more than all
@@ -695,6 +686,10 @@ class Cabin {
     body.pitch = std::clamp(body.pitch + dp, -1.45f, 1.45f);
   }
 
+  // By layout, so E and F stay E and F on AZERTY or Dvorak; by place on the Cyrillic and other
+  // layouts that have no such letters.
+  static SDL_Keycode letter(SDL_Scancode sc) { return letterOf(SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false), sc); }
+
   void key(SDL_Scancode sc, bool down) {
     held[sc] = down;
     uint32_t ev = sc < 232 ? kHid[sc] : 0;
@@ -712,7 +707,7 @@ class Cabin {
       if (!panelOpen()) moveApp(sc == SDL_SCANCODE_LEFT ? -1 : 1);
       return;
     }
-    if (panelOpen() && (held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL]) && SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false) == SDLK_V) {
+    if (panelOpen() && (held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL]) && letter(sc) == SDLK_V) {
       readClipboard([this](auto& t) { pasteInto(t); });
       return;
     }
@@ -724,8 +719,7 @@ class Cabin {
     KeyPress k;
     k.ctrl = held[SDL_SCANCODE_LCTRL] || held[SDL_SCANCODE_RCTRL];
     k.super = held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI];
-    // Letters by layout, so E and F stay E and F on AZERTY or Dvorak.
-    SDL_Keycode kc = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false);
+    SDL_Keycode kc = letter(sc);
     if (kc == SDLK_E) k.key = Key::E;
     else if (kc == SDLK_F) k.key = Key::F;
     else if (sc == SDL_SCANCODE_ESCAPE) k.key = Key::Escape;
@@ -748,15 +742,13 @@ class Cabin {
         }
         else if (k.key == Key::Escape && !k.ctrl && !session) captured = !captured;  // a login session has nowhere else to go
         else if (kc == SDLK_SLASH) toggleSearch();
-        else if (sc == SDL_SCANCODE_X && look.kind == Hit::Tray) tray.openMenu(size_t(look.i));
-        else if (sc == SDL_SCANCODE_X && look.kind == Hit::Slot && !carrying) closeSlot(look.i);
+        else if (kc == SDLK_X && look.kind == Hit::Tray) tray.openMenu(size_t(look.i));
+        else if (kc == SDLK_X && look.kind == Hit::Slot && !carrying) closeSlot(look.i);
         else if (kc == SDLK_X && look.kind == Hit::Player) music.toggle();
         else if (kc == SDLK_N && (look.kind == Hit::Player || look.kind == Hit::Record)) music.skip(1);
         else if (kc == SDLK_X && look.kind == Hit::Record && look.i < int(music.records().size()))
           openMenu("Take " + Music::brief(music.records()[size_t(look.i)].title, 30) + " off the wall?",
-                   {{"Keep it", nullptr}, {"Remove it", [this, id = music.records()[size_t(look.i)].id] {
-                      for (size_t k = 0; k < music.records().size(); ++k) if (music.records()[k].id == id) { music.remove(k); break; }
-                    }}});
+                   {{"Keep it", nullptr}, {"Remove it", [this, id = music.records()[size_t(look.i)].id] { music.remove(recordOf(id)); }}});
         else if (kc == SDLK_M) carrying = !carrying && look.kind == Hit::Slot && table.slots[look.i] ? table.slots[look.i]->id : 0;
         break;
     }
@@ -771,19 +763,29 @@ class Cabin {
   }
 
   bool showPlace(int i) { return i < SlotTable::kPile ? table.show(i) : table.showPile(); }
-  int carried() const { return carrying ? table.find([&](auto& c) { return c.id == carrying; }) : -1; }
+  // Where something is now. Between a question and its answer, things come and go.
+  int slotOf(uint32_t id) const { return table.find([&](auto& c) { return c.id == id; }); }
+  size_t recordOf(const std::string& id) const {  // past the last one if it is gone
+    return size_t(std::find_if(music.records().begin(), music.records().end(), [&](auto& r) { return r.id == id; }) - music.records().begin());
+  }
+  size_t trayOf(const std::string& owner, const std::string& path) const {
+    return size_t(std::find_if(tray.items().begin(), tray.items().end(), [&](auto& t) { return t.owner == owner && t.path == path; }) - tray.items().begin());
+  }
+  int carried() const { return carrying ? slotOf(carrying) : -1; }
   // To another place on the table. What was there goes to where this came from.
   void moveCase(int i, int to) {
     if (i < 0 || !table.slots[i]) { say("No app to move"); return; }
     std::string name = table.slots[i]->name, other = to < SlotTable::kPile && to != i && table.slots[to] ? table.slots[to]->name : "";
+    uint32_t id = table.slots[i]->id;
     table.put(i, to);
+    if (to >= SlotTable::kPile && i < SlotTable::kPile && slotOf(id) == i) { say("The pile is full. Close some apps first"); return; }
     say(to >= SlotTable::kPile ? name + " is on the pile (0)" : other.empty() ? name + " is on " + SlotTable::label(to) : name + " and " + other + " swapped places", 2.5, true);
   }
   void pileMenu() {
     std::vector<Item> m;
     for (int i = SlotTable::kPile; i < SlotTable::kPile + std::min(table.piled(), 14); ++i)
       m.push_back({table.slots[i]->name, [this, id = table.slots[i]->id] {
-                     int k = table.find([&](auto& c) { return c.id == id; });
+                     int k = slotOf(id);
                      if (k >= 0) table.put(k, SlotTable::kPile), table.show(SlotTable::kPile), goToTv();
                    }});
     openMenu("On the pile", m);
@@ -818,21 +820,19 @@ class Cabin {
     };
     for (int i = 0; i < SlotTable::kSlots; ++i)  // running apps first
       if (table.slots[i]) {
-        WindowInfo w;
-        wl.info(table.slots[i]->window, &w);
-        add("Switch to " + table.slots[i]->name, table.slots[i]->name, w.title, 8, [this, i] { table.show(i); goToTv(); });
+        WindowInfo info;
+        wl.info(table.slots[i]->window, &info);
+        add("Switch to " + table.slots[i]->name, table.slots[i]->name, info.title, 8, [this, id = table.slots[i]->id] { if (table.show(slotOf(id))) goToTv(); });
       }
-    for (size_t i = 0; i < tray.items().size(); ++i) {
-      auto& t = tray.items()[i];
-      add(t.name() + "  (in the tray)", t.name(), "", 5, [this, i] { tray.activate(i); });
-    }
+    for (auto& t : tray.items())  // also those that ask not to be seen
+      add(t.name() + "  (in the tray)", t.name(), "", 5, [this, o = t.owner, p = t.path] { tray.activate(trayOf(o, p)); });
     if (!search.query.empty()) {
       for (auto& a : apps) add(a.name, a.name, a.comment, 0, [this, a] { launchApp(a); goToTv(); });
       add("Bazaar: install \"" + search.query + "\"", search.query, "", -95, [this, q = search.query] { bazaar.open(q); });
       add("YouTube: find \"" + search.query + "\"", search.query, "", -96, [this, q = search.query] { music.open(), music.paste(q); });
       if (youtubeLink(search.query)) f.push_back({"Play this link on the record player", 999, [this, q = search.query] { music.playLink(q); }});
-      for (size_t i = 0; i < music.records().size(); ++i)
-        add("Play " + music.records()[i].title + "  (record)", music.records()[i].title, "record music", 3, [this, i] { music.play(i); });
+      for (auto& x : music.records())
+        add("Play " + x.title + "  (record)", x.title, "record music", 3, [this, id = x.id] { music.play(recordOf(id)); });
       auto act = [&](const char* n, std::function<void()> fn) { add(n, n, "", -5, std::move(fn)); };
       if (music.on()) act(music.playing() ? "Pause the music" : "Play the music", [this] { music.toggle(); }), act("Next song", [this] { music.skip(1); });
       act("Record player", [this] { music.open(); });
@@ -886,7 +886,7 @@ class Cabin {
   // ---- desktop controls -------------------------------------------------------
   bool systemKey(SDL_Scancode sc) {  // work everywhere, even in a fullscreen game
     if (!session) return false;      // nested: the host desktop has these
-    if (sc == SDL_SCANCODE_L && (held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI])) lock();
+    if (letter(sc) == SDLK_L && (held[SDL_SCANCODE_LGUI] || held[SDL_SCANCODE_RGUI])) lock();
     else if (sc == SDL_SCANCODE_VOLUMEUP) volume("set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+");
     else if (sc == SDL_SCANCODE_VOLUMEDOWN) volume("set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     else if (sc == SDL_SCANCODE_MUTE) volume("set-mute @DEFAULT_AUDIO_SINK@ toggle");
@@ -899,44 +899,55 @@ class Cabin {
     else return false;
     return true;
   }
-  void volume(const std::string& cmd) {
-    std::string out;
-    if (FILE* p = popen(("wpctl " + cmd + " 2>/dev/null && wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null").c_str(), "r")) {
-      char b[64];
-      while (fgets(b, sizeof b, p)) out += b;
-      pclose(p);
+  // In the background, as a sound server that hangs must not hold up the room. What is asked
+  // for meanwhile goes in one go after that.
+  void volume(const std::string& cmd) { mixer.next += (mixer.next.empty() ? "wpctl " : "; wpctl ") + cmd; }
+  void pollVolume() {
+    bool late = mixer.q.fd >= 0 && now() > mixer.until;
+    if (late || cabin::read(mixer.q)) {
+      float v = 0;
+      std::erase_if(toasts, [](auto& t) { return t.text.starts_with("Volume") || t.text == "Muted"; });
+      if (late || std::sscanf(mixer.q.out.c_str(), "Volume: %f", &v) != 1) say("No sound device");
+      else say(mixer.q.out.find("MUTED") != std::string::npos ? "Muted" : "Volume " + std::to_string(int(std::lround(v * 100))) + "%", 1.5, true);
+      drop(mixer.q);
     }
-    float v = 0;
-    std::erase_if(toasts, [](auto& t) { return t.text.starts_with("Volume") || t.text == "Muted"; });
-    if (std::sscanf(out.c_str(), "Volume: %f", &v) != 1) say("No sound device");
-    else say(out.find("MUTED") != std::string::npos ? "Muted" : "Volume " + std::to_string(int(std::lround(v * 100))) + "%", 1.5, true);
+    if (mixer.next.empty() || mixer.q.fd >= 0) return;
+    ask(mixer.q, {"/bin/sh", "-c", std::exchange(mixer.next, "") + " && wpctl get-volume @DEFAULT_AUDIO_SINK@"});
+    mixer.until = now() + 5;
   }
   // The text copied last, in any app. It comes from that app, so it takes a moment.
   void readClipboard(std::function<void(const std::string&)> done) {
     if (pasting.fd >= 0) close(pasting.fd);
+    wipe(pasting.text);
     pasting = {};
     int p[2];
     if (pipe2(p, O_CLOEXEC)) return;
     fcntl(p[0], F_SETFL, O_NONBLOCK);
     pasting = {p[0], "", now() + 2, std::move(done)};
+    pasting.text.reserve(16384);  // it may be a password: never moved, so wiping it leaves no copies
     wl.paste(p[1]);
   }
   void pollPaste() {
     char b[4096];
     while (pasting.fd >= 0) {
       ssize_t n = read(pasting.fd, b, sizeof b);
-      if (n > 0 && pasting.text.size() < 8192) { pasting.text.append(b, size_t(n)); continue; }
-      if (n < 0 && errno == EAGAIN && now() < pasting.until) return;
+      if (n > 0 && pasting.text.size() < 8192) {
+        pasting.text.append(b, size_t(n)), explicit_bzero(b, size_t(n));
+        continue;
+      }
+      if (n < 0 && (errno == EAGAIN || errno == EINTR) && now() < pasting.until) return;
       close(pasting.fd), pasting.fd = -1;
-      if (!pasting.text.empty()) stir(), pasting.done(std::exchange(pasting.text, ""));
+      if (!pasting.text.empty()) stir(), pasting.done(pasting.text);
+      wipe(pasting.text);
     }
   }
-  void pasteInto(std::string t) {
-    t.erase(std::find_if(t.begin(), t.end(), [](char c) { return c == '\n' || c == '\r'; }), t.end());
+  void pasteInto(const std::string& all) {  // the first line
+    std::string t = all.substr(0, all.find_first_of("\r\n"));
     if (search.open) {
       if (search.query.size() + t.size() < 300) search.query += t, runSearch();
     } else if (music.isOpen()) music.paste(t);
     else if (bazaar.isOpen() && t.size() < 200) bazaar.key(SDL_SCANCODE_UNKNOWN, t);
+    wipe(t);
   }
   void lock() {  // the display server's own secure locker, not ours
     helper({"busctl", "--user", "call", "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", "Lock"});
@@ -956,10 +967,9 @@ class Cabin {
     menu.sel = (menu.sel + d + n) % n;
   }
   void menuKey(SDL_Scancode sc) {
-    SDL_Keycode kc = SDL_GetKeyFromScancode(sc, SDL_KMOD_NONE, false);
     if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_W) menuMove(-1);
     else if (sc == SDL_SCANCODE_DOWN || sc == SDL_SCANCODE_S) menuMove(1);
-    else if (sc == SDL_SCANCODE_RETURN || kc == SDLK_E) menuPick(menu.sel);
+    else if (sc == SDL_SCANCODE_RETURN || letter(sc) == SDLK_E) menuPick(menu.sel);
     else if (sc == SDL_SCANCODE_ESCAPE) menu.items.clear();
   }
 
@@ -988,9 +998,10 @@ class Cabin {
     if (!findProgram("systemsettings").empty()) m.push_back({"Settings", [this] { launch("Settings", {"systemsettings"}, "", "systemsettings"); }});
     openMenu("Workbench", m);
   }
-  void power(const std::string& verb) {
-    if (privateBus) std::fprintf(stderr, "cabin: test run, not doing: systemctl %s\n", verb.c_str());
-    else helper({"systemctl", verb});
+  void power(const std::string& verb, bool wait = false) {
+    if (privateBus) { std::fprintf(stderr, "cabin: test run, not doing: systemctl %s\n", verb.c_str()); return; }
+    pid_t pid = helper({"systemctl", verb});
+    for (int i = 0; wait && pid > 0 && i < 500 && waitpid(pid, nullptr, WNOHANG) == 0; ++i) SDL_Delay(10);
   }
 
   // Asks every app to close and leaves only once they all have, so an app with
@@ -1042,6 +1053,7 @@ class Cabin {
       case Hit::Bazaar: std::fill(std::begin(held), std::end(held), false), bazaar.open(); break;
       case Hit::Player: std::fill(std::begin(held), std::end(held), false), music.open(); break;
       case Hit::Record:
+        if (look.i >= int(music.records().size())) break;  // just taken off the wall
         if (onPlayer(look.i)) music.toggle();
         else music.play(size_t(look.i));
         break;
@@ -1057,7 +1069,7 @@ class Cabin {
     }
   }
 
-  bool onPlayer(int i) const { return music.on() && music.on()->id == music.records()[size_t(i)].id; }
+  bool onPlayer(int i) const { return music.on() && i < int(music.records().size()) && music.on()->id == music.records()[size_t(i)].id; }
 
   void sitDown() {
     V3 at = body.pos + body.forward() * look.t;
@@ -1084,9 +1096,9 @@ class Cabin {
   // Monitor pixel -> TV plane, or the app's picture on a side monitor -> Wayland window pixel.
   void pointer(float x, float y) {
     mx = x, my = y;
-    if (!appInput()) return;
-    WindowId id = shownOn(over);
     auto [pw, ph] = pixels(over);
+    if (!appInput() || pw <= 0 || ph <= 0) return;
+    WindowId id = shownOn(over);
     float u, v;
     if (over) {  // as in Renderer::blitFit
       float k = std::min(float(pw) / float(opt.tvW), float(ph) / float(opt.tvH));
@@ -1103,11 +1115,8 @@ class Cabin {
   void carry(int from, float x, float y) {
     int ww, wh;
     SDL_GetWindowSize(windowOn(from), &ww, &wh);
-    if (x < 0 && from > -1 && windowOn(from - 1)) {
-      SDL_GetWindowSize(windowOn(--from), &ww, &wh), x += float(ww);
-    } else if (x >= float(ww) && from < 1 && windowOn(from + 1)) {
-      x -= float(ww), ++from;
-    }
+    while (x < 0 && from > -1 && windowOn(from - 1)) SDL_GetWindowSize(windowOn(--from), &ww, &wh), x += float(ww);
+    while (x >= float(ww) && from < 1 && windowOn(from + 1)) x -= float(ww), SDL_GetWindowSize(windowOn(++from), &ww, &wh);
     over = from;
     float d = SDL_GetWindowPixelDensity(windowOn(from));
     pointer(x * d, y * d);
@@ -1153,12 +1162,13 @@ class Cabin {
       wl.pointerButton(map[b], down, ms());
     }
   }
-  void wheel(int dx, int dy) {
+  // x and y: in clicks, a touchpad moves by parts of one. dx and dy: the whole ones.
+  void wheel(float x, float y, int dx, int dy) {
     if (!menu.items.empty()) { if (dy) menuMove(dy > 0 ? 1 : -1); return; }
     if (search.open) return;
     if (bazaar.isOpen()) { if (dy) bazaar.wheel(dy); return; }
     if (music.isOpen()) { if (dy) music.wheel(dy); return; }
-    if (appInput()) { wl.pointerAxis(dx, dy, ms()); return; }
+    if (appInput()) { wl.pointerAxis(x, y, dx, dy, ms()); return; }
     if (look.kind == Hit::Tv && dy) volume(dy < 0 ? "set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" : "set-volume @DEFAULT_AUDIO_SINK@ 5%-");
     if (look.kind == Hit::Player && dy) {
       music.louder(dy < 0 ? 5 : -5);
@@ -1173,15 +1183,13 @@ class Cabin {
 
   void syncFocus() {
     WindowId want = appInput() ? typing() : 0;
-    static WindowId had = 0;
     wl.focus(want);
-    static uint32_t layout = 0;
-    if (want && (want != had || layout != hostKeys.layout)) {
+    if (want && (want != hadKeys || layoutWas != hostKeys.layout)) {
       SDL_Keymod m = SDL_GetModState();
-      wl.setLocks(m & SDL_KMOD_CAPS, m & SDL_KMOD_NUM, layout = hostKeys.layout);
+      wl.setLocks(m & SDL_KMOD_CAPS, m & SDL_KMOD_NUM, layoutWas = hostKeys.layout);
     }
-    if (want && want != had) pointer(mx, my);
-    had = want;
+    if (want && want != hadKeys) pointer(mx, my);
+    hadKeys = want;
   }
 
   // Shows the app's cursor over the TV and hands the mouse to games that lock it.
@@ -1242,7 +1250,8 @@ class Cabin {
     return {-.60f + float(k % 5) * .30f + skew, .106f + float(under) * kCaseH, k < 5 ? -.297f : .092f};
   }
 
-  // Tray icons stand on the TV bench, either side of the soundbar.
+  // Tray icons stand on the TV bench, either side of the soundbar. Not those that ask to be out of sight.
+  int onBench() const { return std::min(8, int(tray.shown())); }
   static V3 trayPos(int i) { return {(i < 4 ? .84f : -1.38f) + float(i % 4) * .18f, .57f, kZ0 + .34f}; }
 
   // What you cannot walk through. R: how far to stay away.
@@ -1272,7 +1281,7 @@ class Cabin {
     test(Hit::Bench, 0, {5.9f, 1.2f, 2.2f}, {1.2f, 1.4f, 4}, 2.5f);
     test(Hit::Player, 0, {1.55f, .5f, kZ1 - .25f}, {1.75f, 1.0f, .5f}, 2.8f);
     for (int i = 0; i < std::min(kRecords, int(music.records().size())); ++i) test(Hit::Record, i, recordAt(i) - V3{.02f, 0, 0}, {.36f, .36f, .08f}, 3.4f, .1f);
-    for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) test(Hit::Tray, i, trayPos(i), {.15f, .15f, .1f}, 4.5f, .3f);
+    for (int i = 0; i < onBench(); ++i) test(Hit::Tray, i, trayPos(i), {.15f, .15f, .1f}, 4.5f, .3f);
     for (int b = 0; b < kShelves; ++b) {
       test(Hit::Bay, b, {kX0 + .18f, 1.4f, kShelfZ + kBayW * (float(b) + .5f)}, {.36f, 2.6f, kBayW}, 3.2f);
       for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n)
@@ -1330,18 +1339,19 @@ class Cabin {
     }
     if (!seated && glide.t >= 1) body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
     hostKeys.poll();
+    if (std::exchange(hostKeys.changed, false)) wl.setKeymap(hostKeys.keymap), hadKeys = 0;  // Caps Lock and layout have to be told again
     notifier.poll();
     tray.poll();
-    bazaar.poll(now()), music.poll(now()), pollPaste();
+    bazaar.poll(now()), music.poll(now()), pollPaste(), pollVolume();
+    if (icons.renewed()) findIcons();
     checkLeaving();
     syncFocus();
     syncCursor();
     if (modes.mode() == Mode::Full && !modes.settled() && !over) pointer(mx, my);
     if (now() >= nextSample) {
       nextSample = now() + 1;
-      metrics.sample();
-      paintPanel();
-      paintClock();
+      workbench.sample();
+      clock.tick();
       checkShelf();
       bool want = false;
       for (int k : {-1, 0, 1}) want |= shownOn(k) && wl.keepsAwake(shownOn(k));  // a video on the TV holds off the lock screen
@@ -1363,121 +1373,6 @@ class Cabin {
     body.pos.x = x, body.pos.z = z;
   }
 
-  static void words(cairo_t* c, const std::string& s, const char* font, double x, double y, int align = 0) {  // align: 0 left, 1 centre
-    PangoLayout* l = pango_cairo_create_layout(c);
-    PangoFontDescription* d = pango_font_description_from_string(font);
-    pango_layout_set_font_description(l, d), pango_font_description_free(d);
-    pango_layout_set_text(l, s.c_str(), -1);
-    int tw, th;
-    pango_layout_get_pixel_size(l, &tw, &th);
-    cairo_move_to(c, align ? x - tw / 2.0 : x, y - th / 2.0);
-    pango_cairo_show_layout(c, l);
-    g_object_unref(l);
-  }
-  // The workbench screens: load now, load over time, and this computer.
-  void paintPanel() {
-    static constexpr double hue[3][3] = {{.25, 1, .55}, {.35, .80, 1}, {1, .72, .30}};
-    static const char* name[3] = {"CPU", "RAM", "GPU"};
-    auto back = [](cairo_t* c) { cairo_set_source_rgb(c, .015, .045, .04), cairo_paint(c); };
-    r.paint(panel, 512, 298, [&](cairo_t* c) {
-      back(c);
-      cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
-      for (int i = 0; i < 3; ++i) {
-        double x = 92 + i * 164, y = 140, v = std::array{metrics.cpu, metrics.ram, metrics.gpu}[size_t(i)], a0 = .75 * M_PI;
-        cairo_set_line_width(c, 15);
-        cairo_set_source_rgba(c, hue[i][0], hue[i][1], hue[i][2], .16), cairo_new_path(c), cairo_arc(c, x, y, 58, a0, a0 + 1.5 * M_PI), cairo_stroke(c);
-        if (v >= 0) {
-          if (v > .9) cairo_set_source_rgb(c, 1, .35, .25);
-          else cairo_set_source_rgb(c, hue[i][0], hue[i][1], hue[i][2]);
-          cairo_new_path(c), cairo_arc(c, x, y, 58, a0, a0 + 1.5 * M_PI * std::clamp(v, .01, 1.)), cairo_stroke(c);
-        }
-        cairo_set_source_rgb(c, .88, 1, .95);
-        words(c, v < 0 ? "n/a" : std::to_string(int(v * 100 + .5)) + "%", "Sans Bold 19", x, y, 1);
-        cairo_set_source_rgb(c, .55, .75, .68), words(c, name[i], "Sans Bold 15", x, y + 66, 1);
-      }
-    });
-    r.paint(graph, 640, 372, [&](cairo_t* c) {
-      back(c);
-      cairo_set_line_width(c, 1), cairo_set_source_rgba(c, .3, .8, .6, .14);
-      for (int i = 0; i <= 4; ++i) cairo_move_to(c, 20, 70 + i * 70), cairo_line_to(c, 620, 70 + i * 70), cairo_stroke(c);
-      for (int i = 0; i < 3; ++i) {
-        cairo_set_source_rgb(c, hue[i][0], hue[i][1], hue[i][2]), words(c, name[i], "Sans Bold 17", 24 + i * 90, 34);
-        size_t n = metrics.history.size();
-        if (n < 2 || metrics.history.back()[size_t(i)] < 0) continue;
-        cairo_new_path(c);
-        for (size_t k = 0; k < n; ++k) cairo_line_to(c, 620 - double(n - 1 - k) * 600 / 89, 350 - 280 * std::clamp(metrics.history[k][size_t(i)], 0.f, 1.f));
-        cairo_set_line_width(c, 3.5), cairo_stroke_preserve(c);
-        cairo_line_to(c, 620, 350), cairo_line_to(c, 620 - double(n - 1) * 600 / 89, 350), cairo_close_path(c);
-        cairo_set_source_rgba(c, hue[i][0], hue[i][1], hue[i][2], .10), cairo_fill(c);
-      }
-    });
-    utsname u{};
-    uname(&u);
-    double up = 0;
-    std::ifstream("/proc/uptime") >> up;
-    std::error_code ec;
-    auto disk = std::filesystem::space("/", ec);
-    int m_ = int(up / 60);
-    std::string rows[4][2] = {{"Name", u.nodename}, {"Kernel", u.release}, {"Up for", (m_ >= 60 ? std::to_string(m_ / 60) + " h " : "") + std::to_string(m_ % 60) + " min"},
-                              {"Disk free", ec ? "n/a" : std::to_string(disk.available >> 30) + " of " + std::to_string(disk.capacity >> 30) + " GB"}};
-    r.paint(facts, 512, 298, [&](cairo_t* c) {
-      back(c);
-      for (int i = 0; i < 4; ++i) {
-        cairo_set_source_rgb(c, .35, .85, .60), words(c, rows[i][0], "Sans 15", 30, 52 + i * 64);
-        cairo_set_source_rgb(c, .88, 1, .95), words(c, rows[i][1], "Sans Bold 16", 190, 52 + i * 64);
-      }
-    });
-  }
-
-  void paintClock() {
-    char t[64];
-    time_t s = time(nullptr);
-    strftime(t, sizeof t, "%H:%M\n%a %-d %b\n%A, %-d %B", localtime(&s));
-    if (clockText == t) return;
-    clockText = t;
-    std::istringstream in(clockText);
-    std::string hm, day, longDay;
-    std::getline(in, hm), std::getline(in, day), std::getline(in, longDay);
-    r.paint(clock, 352, 176, [&](cairo_t* c) {
-      cairo_set_source_rgb(c, .035, .03, .028), cairo_paint(c);
-      cairo_set_source_rgb(c, 1, .83, .56);
-      words(c, hm, "Sans Bold 56", 176, 72, 1), words(c, day, "Sans Medium 21", 176, 142, 1);
-    });
-    r.paint(idle, 1920, 1080, [&](cairo_t* c) {  // what the TV shows with no app: hills under an aurora
-      cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, 0, 1080);
-      cairo_pattern_add_color_stop_rgb(g, 0, .012, .035, .060), cairo_pattern_add_color_stop_rgb(g, .65, .03, .16, .17), cairo_pattern_add_color_stop_rgb(g, 1, .05, .24, .21);
-      cairo_set_source(c, g), cairo_paint(c), cairo_pattern_destroy(g);
-      uint32_t seed = 5;
-      auto rnd = [&] { seed = seed * 1664525u + 1013904223u; return double(seed >> 8) / 16777216.; };
-      for (int i = 0; i < 260; ++i) {
-        double x = rnd() * 1920, y = rnd() * 640, q = rnd();
-        cairo_set_source_rgba(c, .85, 1, .97, .15 + q * .6), cairo_arc(c, x, y, .6 + q * q * 1.5, 0, 2 * M_PI), cairo_fill(c);
-      }
-      cairo_set_operator(c, CAIRO_OPERATOR_ADD);
-      for (int b = 0; b < 3; ++b)
-        for (int x = -10; x < 1930; x += 3) {
-          double q = x / 1920. * 6.28, y = 430 - b * 95 + 80 * std::sin(q * .9 + b * 1.9) + 34 * std::sin(q * 2.7 + b), l = 250 + 90 * std::sin(q * 1.6 + b * 2.3) + 26 * std::sin(x * .071 + b);
-          double al = .115 * (.6 + .4 * std::sin(q * 3.1 + b * 1.3)) * (.82 + .18 * std::sin(x * .19 + std::sin(x * .043) * 3));
-          g = cairo_pattern_create_linear(0, y - l, 0, y + 40);
-          cairo_pattern_add_color_stop_rgba(g, 0, .10, .35, .75, 0), cairo_pattern_add_color_stop_rgba(g, .7, b == 1 ? .10 : .05, .85, .62, al), cairo_pattern_add_color_stop_rgba(g, 1, .2, 1, .7, 0);
-          cairo_set_source(c, g), cairo_rectangle(c, x, y - l, 3, l + 40), cairo_fill(c), cairo_pattern_destroy(g);
-        }
-      cairo_set_operator(c, CAIRO_OPERATOR_OVER);
-      for (int i = 0; i < 4; ++i) {
-        cairo_move_to(c, 0, 1080);
-        for (int x = 0; x <= 1920; x += 6) {
-          double q = x * .0016 * (1 + i * .35) + i * 4.1;
-          cairo_line_to(c, x, 760 + i * 78 - (115 - i * 20) * std::fabs(std::sin(q)) - 32 * std::sin(q * 2.9 + i) - 6 * std::sin(q * 13));
-        }
-        cairo_line_to(c, 1920, 1080), cairo_close_path(c);
-        cairo_set_source_rgb(c, .028 - i * .006, .13 - i * .030, .135 - i * .030), cairo_fill(c);
-      }
-      cairo_set_source_rgb(c, .93, 1, .98);
-      words(c, hm, "Sans Light 118", 960, 400, 1), words(c, longDay, "Sans 30", 960, 535, 1);
-      cairo_set_source_rgba(c, .85, 1, .95, .72), words(c, "Pick a case from the shelf, or tap Super to search", "Sans 21", 960, 985, 1);
-    });
-  }
-
   // ---- drawing --------------------------------------------------------------------------
   // What is new decides what gets drawn:
   // - the room while the view or something in it moves, every frame; else 30 times a second,
@@ -1486,6 +1381,8 @@ class Cabin {
   // - prompts and panels when they change.
   // Returns whether the middle monitor has something new to show.
   bool draw() {
+    roomNew = swapped = false;
+    if (w <= 0 || h <= 0) { wl.flush(); return false; }  // a window without a size shows nothing
     double t = now();
     WindowId aw = shown();
     bool inRoom = modes.blend() < 2.f, walk = modes.mode() == Mode::Walk, still = modes.settled() && !walk, every = !shots.empty() || bench.until > 0;
@@ -1522,14 +1419,16 @@ class Cabin {
   struct Picture { GLuint id; int w, h; };
   Picture tvPicture() {
     GLuint t = shown() ? wl.texture(shown()) : 0;
-    return t ? Picture{t, opt.tvW, opt.tvH} : Picture{idle.id, idle.w, idle.h};
+    if (t) return {t, opt.tvW, opt.tvH};
+    Tex idle = clock.picture(r);
+    return {idle.id, idle.w, idle.h};
   }
 
   // The room is one picture from one camera, as large as all the monitors that show it
   // together, and each shows its part. Places are in pixels of the middle monitor, from
   // its upper left corner, as the monitors are arranged in the system's settings.
   struct Area { int x, y, w, h; bool operator==(const Area&) const = default; };
-  bool roomOn(int screen) const { return !screen || (windowOn(screen) && pixels(screen).first && !shownOn(screen)); }
+  bool roomOn(int screen) const { return !screen || (windowOn(screen) && pixels(screen).first > 0 && pixels(screen).second > 0 && !shownOn(screen)); }
   Area areaOf(int screen) const {
     if (!screen) return {0, 0, w, h};
     SDL_Rect m, b;
@@ -1561,6 +1460,7 @@ class Cabin {
   bool drawnWide = false;
   Area drawnArea{};
   void drawRoom(bool wide, Area a, const Camera& c) {
+    workbench.paint(r), clock.paint(r);
     GLuint tv = tvPicture().id;
     float k = std::tan(fov / 2) * 2 / float(h), cx = float(w) / 2, cy = float(h) / 2;
     scene.begin({c, a.w, a.h, (float(a.x) - cx) * k, (float(a.x + a.w) - cx) * k, (cy - float(a.y + a.h)) * k, (cy - float(a.y)) * k,
@@ -1581,7 +1481,7 @@ class Cabin {
   // After the middle one is on its way. During a fullscreen app the room to the sides
   // stands still, so games keep the GPU.
   void drawSides() {
-    if (!side[0].win && !side[1].win) return;
+    if ((!side[0].win && !side[1].win) || w <= 0 || h <= 0) return;
     if (modes.blend() == 2.f && (roomOn(-1) || roomOn(1))) {
       bool want = !shots.empty() || now() - roomAt > 30;
       for (int k : {-1, 1}) want |= roomOn(k) && !side[k > 0].room;
@@ -1589,7 +1489,7 @@ class Cabin {
     }
     for (int k : {-1, 1}) {
       Side& s = side[k > 0];
-      if (!s.win || !s.w) continue;
+      if (!s.win || s.w <= 0 || s.h <= 0) continue;
       WindowId id = shownOn(k);
       bool news = id && (wl.fresh(id) || s.app != id || !shots.empty());
       GLuint app = news ? wl.texture(id) : 0;
@@ -1618,14 +1518,14 @@ class Cabin {
     bool walk = modes.mode() == Mode::Walk;
     bool on = walk && (look.kind == Hit::Case || look.kind == Hit::Slot || look.kind == Hit::Record);
     if (on && (look.kind != lifted.kind || look.i != lifted.i)) lifted = look, lift = 0;
-    lift = std::clamp(lift + (on ? .14f : -.14f), 0.f, 1.f);
+    lift = std::clamp(lift + (on ? 8.4f : -8.4f) * step, 0.f, 1.f);
     size_t key = 1469598103934665603u;
     auto mixIn = [&](size_t x) { key = (key ^ x) * 1099511628211u; };
     mixIn(size_t(stocked));
     for (int p : page) mixIn(size_t(p));
     for (auto& s : table.slots) mixIn(s ? std::hash<std::string>{}(s->name) : 0);
     if (carrying && carried() < 0) carrying = 0;
-    mixIn(size_t(table.active + 1)), mixIn(tray.items().size()), mixIn(carrying);
+    mixIn(size_t(table.active + 1)), mixIn(tray.shown()), mixIn(carrying);
     for (int i = 0; i < SlotTable::kSlots; ++i)
       if (auto& s = table.slots[i]) {
         V3 p = slotPos(i);
@@ -1642,7 +1542,6 @@ class Cabin {
     mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
     if (key == movingKey) return;
     live();
-    static size_t shapeWas = 0;
     movingKey = key;
     moving.clear(), moving.block = false;
     for (int b = 0; b < kShelves; ++b) {
@@ -1677,9 +1576,9 @@ class Cabin {
       float a = music.arm(), turn = a < 1 ? mix(.86f, .575f, smooth(0, 1, a)) : mix(.575f, .40f, a - 1), up = .012f * std::sin(std::min(1.f, a) * 3.1416f);
       V3 pivot{1.42f, kPlatter.y + .012f, kPlatter.z + .13f}, to = kPlatter - pivot;
       float th = std::atan2(to.z, to.x) + turn;
-      V3 d{std::cos(th), 0, std::sin(th)}, tip = pivot + d * .235f + V3{0, up - .004f, 0}, side{-d.z, 0, d.x};
+      V3 d{std::cos(th), 0, std::sin(th)}, tip = pivot + d * .235f + V3{0, up - .004f, 0}, across{-d.z, 0, d.x};
       moving.tube(pivot - d * .035f, tip - d * .03f, .0042f, .0036f, {.82f, .82f, .80f}, kSatin, 8), moving.tube(pivot - d * .060f, pivot - d * .030f, .012f, .012f, {.30f, .30f, .31f}, kSatin, 14);
-      moving.tube(tip - d * .03f, tip + side * .006f, .006f, .005f, kBlack, kSatin, 8);
+      moving.tube(tip - d * .03f, tip + across * .006f, .006f, .005f, kBlack, kSatin, 8);
     }
     moving.at({});
     patioLeaf(moving, leafAt(smooth(0, 1, slid)));
@@ -1687,7 +1586,7 @@ class Cabin {
       V3 c = leafAt(smooth(0, 1, slid)) + V3{kLeafW / 2 - .033f, -.1f, z};
       moving.box(c, {.022f, .30f, .018f}, {.80f, .79f, .76f}, kSatin, .006f);
     }
-    for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) {
+    for (int i = 0; i < onBench(); ++i) {
       V3 c = trayPos(i);
       moving.box(c, {.15f, .15f, .024f}, kOak, kWood, .012f), moving.box(c + V3{0, -.06f, -.03f}, {.09f, .02f, .06f}, kDark, kWood);
     }
@@ -1741,10 +1640,10 @@ class Cabin {
 
   // Everything with a texture: covers, lettering, screens.
   void drawPictures() {
-    scene.picture(clock.id, {-4.2f, 2.58f, kZ0 + .047f}, {.35f, 0, 0}, {0, .175f, 0}, Scene::Glow, V3{1, 1, 1} * .9f);
+    scene.picture(clock.wall.id, {-4.2f, 2.58f, kZ0 + .047f}, {.35f, 0, 0}, {0, .175f, 0}, Scene::Glow, V3{1, 1, 1} * .9f);
     auto place = [](int i) { Screen s = screenAt(i); return s.mid + cross(s.right, {0, 1, 0}) * .002f + V3{0, .005f, 0}; };
-    for (int i = 0; i < 3; ++i) scene.picture((i == 0 ? graph : i == 1 ? panel : facts).id, place(i), screenAt(i).right * (kScreenW / 2 - .012f), {0, kScreenH / 2 - .017f, 0}, Scene::Glow, V3{1, 1, 1} * 1.1f, (kScreenW / 2 - .012f) / kScreenBend);
-    scene.picture(graph.id, {kX1 - .058f, 2.1f, 2.1f}, {0, 0, .77f}, {0, .432f, 0}, Scene::Glow);
+    for (int i = 0; i < 3; ++i) scene.picture((i == 0 ? workbench.graph : i == 1 ? workbench.gauges : workbench.facts).id, place(i), screenAt(i).right * (kScreenW / 2 - .012f), {0, kScreenH / 2 - .017f, 0}, Scene::Glow, V3{1, 1, 1} * 1.1f, (kScreenW / 2 - .012f) / kScreenBend);
+    scene.picture(workbench.graph.id, {kX1 - .058f, 2.1f, 2.1f}, {0, 0, .77f}, {0, .432f, 0}, Scene::Glow);
     auto letters = [&](const std::string& s, V3 c, float hh, V3 gain) {
       auto t = r.text(s, 96);
       scene.picture(t.id, c, {hh * float(t.w) / float(t.h), 0, 0}, {0, hh, 0}, Scene::Glow, gain);
@@ -1771,7 +1670,7 @@ class Cabin {
         scene.picture(t.id, {p.x, .0938f, p.z}, {.085f * float(t.w) / float(t.h), 0, 0}, {0, 0, -.085f}, Scene::Glow, V3{1, 1, 1} * .8f);
       }
     }
-    for (int i = 0; i < std::min(8, int(tray.items().size())); ++i) {
+    for (int i = 0; i < onBench(); ++i) {
       auto& t = tray.items()[size_t(i)];
       auto& x = trayTex[t.owner + t.path];
       if (x.serial != t.serial) {
@@ -1811,8 +1710,8 @@ class Cabin {
     }
     V3 still = leafAt(1) - V3{.04f, 0, .065f}, leaf = leafAt(smooth(0, 1, slid));
     if (bool out = body.pos.z < kPatio.z; out) std::swap(still, leaf);  // the farther one first
-    scene.picture(clock.id, kComputer + V3{.1265f, .285f, 0}, {0, 0, -.250f}, {0, .232f, 0}, Scene::Glass);
-    for (V3 c : {still, leaf}) scene.picture(clock.id, c + V3{0, .02f, 0}, {kLeafW / 2 - .06f, 0, 0}, {0, kLeafH / 2 - .06f, 0}, Scene::Glass);
+    scene.picture(clock.wall.id, kComputer + V3{.1265f, .285f, 0}, {0, 0, -.250f}, {0, .232f, 0}, Scene::Glass);
+    for (V3 c : {still, leaf}) scene.picture(clock.wall.id, c + V3{0, .02f, 0}, {kLeafW / 2 - .06f, 0, 0}, {0, kLeafH / 2 - .06f, 0}, Scene::Glass);
   }
 
   std::string prompt() const {
@@ -1886,7 +1785,7 @@ class Cabin {
 
   void shutdown() {
     if (!gl) { SDL_Quit(); return; }
-    music.shutdown();
+    music.shutdown(), drop(mixer.q);
     modes.leave();
     for (int i = 0; i < SlotTable::kSlots; ++i) closeSlot(i);
     double end = now() + 2;  // give apps a moment to save and exit
@@ -1920,7 +1819,10 @@ class Cabin {
   } bench;
   void benchBegin() {
     if (!bench.until) return;
-    if (!bench.query) glGenQueries(1, &bench.query);
+    if (!bench.query) {
+      if (!epoxy_has_gl_extension("GL_EXT_disjoint_timer_query")) { fail("bench: this GPU cannot measure time"); bench.until = 0; return; }
+      glGenQueries(1, &bench.query);
+    }
     bench.start = now();
     glBeginQuery(GL_TIME_ELAPSED_EXT, bench.query);
     bench.open = true;
@@ -1988,7 +1890,6 @@ class Cabin {
       } else if (cmd == "wait") {
         resumeAt = now() + std::stod(rest) / 1000;
       } else if (cmd == "run") {
-        std::vector<std::string> a;
         DesktopApp d;
         d.exec = rest;
         launch(rest.substr(0, rest.find(' ')), execToArgv(d));

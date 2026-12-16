@@ -3,6 +3,7 @@
 # Screenshots land in build/e2e/. X11 and game input are covered by e2e-x11.sh.
 set -eu
 cd "$(dirname "$0")/.."
+unset CABIN_SESSION CABIN_PRIVATE_BUS  # run from within Cabin, it must not act on that session
 bin=${CABIN_BIN:-build/cabin}
 out=$PWD/build/e2e; rm -rf "$out"; mkdir -p "$out"
 cat > "$out/script" <<S
