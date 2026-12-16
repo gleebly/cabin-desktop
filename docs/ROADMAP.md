@@ -12,7 +12,7 @@
 | Programs that start with the session | Wired up through systemd, not yet run in a real login |
 | Video holds off the lock screen | Written, not tested |
 | Bazaar panel | Search, details and updates work with the real package lists. Install and remove tested with a stand-in pacman, not yet with a real package |
-| Record player | Songs, playlists and search tried with the real YouTube and no loudspeaker. Private playlists and videos that need a login do not work |
+| Record player | Songs, playlists and search tried with the real YouTube and no loudspeaker. Liked songs tried with a real account in Floorp (Flatpak); other browsers are written, not tested. Other private playlists and videos that need a login do not work |
 | Sitting on the couch | Done |
 | Several monitors | Room and apps on the monitors left and right, tested with three virtual ones in KWin, not yet in a real login. Dragging from one to another is written, not tested |
 

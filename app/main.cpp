@@ -836,6 +836,7 @@ class Cabin {
       auto act = [&](const char* n, std::function<void()> fn) { add(n, n, "", -5, std::move(fn)); };
       if (music.on()) act(music.playing() ? "Pause the music" : "Play the music", [this] { music.toggle(); }), act("Next song", [this] { music.skip(1); });
       act("Record player", [this] { music.open(); });
+      if (!music.isKept("LM")) act("Play my liked songs", [this] { music.playLink(kLikedSongs); });
       if (session) {
         act("Lock", [this] { lock(); });
         act("Sleep", [this] { power("suspend"); });

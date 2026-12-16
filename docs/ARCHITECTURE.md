@@ -115,6 +115,14 @@ it inherits. When Cabin goes, the socket closes and mpv quits. Cabin decides wha
 and hands mpv one song at a time. Finding a song on YouTube takes about four seconds, and
 YouTube refuses the address for a few more, so the next song is looked up while one plays;
 then it starts within a second. If such an address has gone stale, mpv gets the plain link.
+YouTube refuses a good song now and then, so each gets a second attempt before Cabin skips it.
+
+The songs you like are list `LM` on YouTube, which only its owner can see. For that list (and
+`LL`, liked videos) `music.sh` has yt-dlp read the cookies of a browser: it tries those that
+have any, the one used last first, until one is signed in. Nothing else uses the login, so the
+songs themselves are played without an account, and Cabin stores no part of it. This record
+always starts shuffled, whatever the Shuffle setting of the others. Playing a list asks for it
+again, and what is new joins the songs still to come.
 
 Copied text reaches Cabin through `Compositor::paste`, which asks the app that owns the
 clipboard, as any other app would. Cabin reads it when you press `Ctrl+V` in a panel, and

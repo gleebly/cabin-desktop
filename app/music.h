@@ -51,6 +51,7 @@ class Music {
   void skip(int by);
   void louder(int by);
   void remove(size_t record);
+  bool isKept(const std::string& id) const;
   std::string missing() const;  // a program we need and do not have
   static std::string brief(const std::string& s, size_t most);
   Renderer::Tex cover(Renderer& r, const Song& s);
@@ -61,7 +62,7 @@ class Music {
   struct Row { std::string title, about; const Song* pic; int secs; };
 
   void put_(Record r, const std::string& first);
-  void load();
+  void load(bool again = false);
   const Song* upcoming() const;
   void nextIs(const std::string& id, const std::string& stream);  // address, tab, from when on
   void start();
@@ -72,7 +73,7 @@ class Music {
   void mix();
   void setPaused(bool p);
   void keep(const Record& r);
-  bool isKept(const std::string& id) const;
+  void renew(Record r);
   void save() const;
   void edited(bool now);
   void look(const std::string& link);
@@ -91,6 +92,7 @@ class Music {
   std::vector<Record> kept_;
   Record on_;
   bool has_ = false, paused_ = false, loading_ = false, shuffle_ = false, repeat_ = false;
+  bool mixed_ = false;  // this record is being shuffled; the songs you like always start that way
   std::vector<int> order_;
   int at_ = 0, volume_ = 70, fails_ = 0;
   double pos_ = 0, length_ = 0, pausedAt_ = 0;
@@ -102,6 +104,7 @@ class Music {
   double nextFrom_ = 0, startAt_ = 0;  // when YouTube will hand it out, in seconds since 1970; when we may start, on our clock
   std::string play_;                   // what to send then
   bool direct_ = false;           // playing from such an address
+  bool again_ = false;            // one attempt at this song has failed already
   int asked_ = 0, entry_ = 0;  // number of our last request to play, and mpv's name for it
 
   bool open_ = false, dirty_ = true, removing_ = false;

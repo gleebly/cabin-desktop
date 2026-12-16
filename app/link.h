@@ -41,4 +41,8 @@ inline Link youtubeLink(std::string s) {
   return l;
 }
 
+// The lists of what you like, which only you can see: LM has the songs, LL has any video.
+inline constexpr const char* kLikedSongs = "https://www.youtube.com/playlist?list=LM";
+inline bool isLiked(const std::string& list) { return list == "LM" || list == "LL"; }
+
 }  // namespace cabin

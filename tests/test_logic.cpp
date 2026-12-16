@@ -142,6 +142,7 @@ int main() {
     Link l = youtubeLink("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLabc_-1&index=2");
     CHECK(l.song == "aqz-KE-bpKQ" && l.list == "PLabc_-1" && l.url == "https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLabc_-1&index=2");
     CHECK(youtubeLink("music.youtube.com/playlist?list=OLAK5uy").list == "OLAK5uy" && youtubeLink("https://www.youtube.com/@somebody"));
+    CHECK(isLiked(youtubeLink(kLikedSongs).list) && isLiked(youtubeLink("https://music.youtube.com/watch?v=aqz-KE-bpKQ&list=LM").list) && !isLiked(l.list) && !isLiked(""));
     for (const char* s : {"", "lofi beats", "youtube", "https://www.youtube.com/", "https://www.youtube.com/feed/subscriptions", "https://youtu.be/short", "https://evil.example/watch?v=aqz-KE-bpKQ", "https://youtube.com.evil.example/watch?v=aqz-KE-bpKQ",
                           "--exec=x youtu.be/aqz-KE-bpKQ", "file:///youtu.be/aqz-KE-bpKQ"}) CHECK(!youtubeLink(s));
   }

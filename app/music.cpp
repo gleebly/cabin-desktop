@@ -136,18 +136,19 @@ void Music::play(size_t i) {
   if (i >= kept_.size()) return;
   if (has_ && on_.id == kept_[i].id) { if (paused_) toggle(); return; }
   put_(kept_[i], "");
-  // Playlists grow: what is new in this one is there the next time.
-  if (on_.songs.size() > 1 && missing().empty()) refreshed_ = on_.id, ask(refresh_, {script, "look", on_.url});
+  // Playlists grow: ask what is in this one now.
+  if ((on_.songs.size() > 1 || isLiked(on_.id)) && missing().empty()) refreshed_ = on_.id, ask(refresh_, {script, "look", on_.url});
 }
 void Music::put_(Record r, const std::string& first) {
   if (r.songs.empty()) return;
   if (auto m = missing(); !m.empty()) { open(); return; }
   on_ = std::move(r), has_ = true, paused_ = false, fails_ = 0;
+  mixed_ = shuffle_ || isLiked(on_.id);
   order_.resize(on_.songs.size());
   std::iota(order_.begin(), order_.end(), 0);
   at_ = 0;
   for (size_t i = 0; i < on_.songs.size(); ++i) if (on_.songs[i].id == first) at_ = int(i);
-  if (shuffle_ && order_.size() > 1) {
+  if (mixed_ && order_.size() > 1) {
     if (first.empty()) at_ = int(std::random_device{}() % order_.size());
     mix();
   }
@@ -157,10 +158,22 @@ void Music::mix() {  // the song that plays comes first, the others in any order
   int cur = order_[size_t(at_)];
   std::iota(order_.begin(), order_.end(), 0);
   at_ = cur;
-  if (!shuffle_) return;
+  if (!mixed_) return;
   std::swap(order_[0], order_[size_t(cur)]);
   std::shuffle(order_.begin() + 1, order_.end(), std::mt19937{std::random_device{}()});
   at_ = 0;
+}
+void Music::renew(Record r) {  // the record that is on has other songs now; the one that plays goes on
+  auto same = [](auto& a, auto& b) { return a.id == b.id; };
+  if (std::equal(r.songs.begin(), r.songs.end(), on_.songs.begin(), on_.songs.end(), same)) return;
+  auto it = std::find_if(r.songs.begin(), r.songs.end(), [&](auto& s) { return s.id == song()->id; });
+  if (it == r.songs.end()) return;
+  at_ = int(it - r.songs.begin());
+  on_ = std::move(r);
+  order_.resize(on_.songs.size());
+  std::iota(order_.begin(), order_.end(), 0);
+  mix();
+  if (view_ == View::Songs) choose(sel_);
 }
 
 void Music::start() {
@@ -197,11 +210,12 @@ void Music::send(const std::string& command) {
   std::string s = "{\"command\":[" + command + "],\"request_id\":" + std::to_string(asked_) + "}\n";
   if (::send(fd_, s.data(), s.size(), MSG_NOSIGNAL) != ssize_t(s.size())) kill(mpv_, SIGKILL);  // it stopped listening; exited() cleans up
 }
-void Music::load() {
+void Music::load(bool again) {
   start();
   const Song* s = song();
   if (!s) return;
   ++asked_, entry_ = 0;
+  again_ = again || (nextId_ == s->id && nextUrl_.empty() && ahead_.fd < 0);  // looking it up counts as one
   loading_ = true, pos_ = 0, length_ = s->secs, paused_ = false;
   direct_ = nextId_ == s->id && !nextUrl_.empty();  // an id has only letters, digits, - and _
   play_ = "\"loadfile\",\"" + (direct_ ? std::exchange(nextUrl_, "") : "https://www.youtube.com/watch?v=" + s->id) + "\",\"replace\"";
@@ -209,7 +223,7 @@ void Music::load() {
   if (direct_) nextId_.clear();
   send("\"stop\""), send("\"set_property\",\"pause\",false");
   dirty_ = true;
-  if (say) say("♪  " + brief(s->title, 60));
+  if (say && !again) say("♪  " + brief(s->title, 60));
 }
 void Music::nextIs(const std::string& id, const std::string& stream) {
   auto f = split(stream, '\t');
@@ -251,7 +265,7 @@ void Music::heard(const std::string& l) {
 }
 void Music::ended(bool failed) {
   entry_ = 0, dirty_ = true;
-  if (failed && direct_) { load(); return; }  // the address had gone stale
+  if (failed && (direct_ || !again_)) { load(true); return; }  // a stale address, or YouTube refused it for no reason
   if (failed) {
     std::string t = brief(song()->title, 40);
     if (++fails_ >= 3 || on_.songs.size() == 1) {
@@ -319,7 +333,8 @@ Music::Record Music::recordOf(const std::string& out, const std::string& url, st
     if (r.songs.empty() && stream) *stream = f[5] + '\t' + f[6];
     r.songs.push_back({f[1], clean(title), clean(f[3]), atoi(f[2].c_str())});
   }
-  if (r.songs.size() == 1 || r.id.empty()) {
+  if (r.id == "LM") r.title = "Liked songs";
+  if ((r.songs.size() == 1 && !isLiked(r.id)) || r.id.empty()) {
     if (!r.songs.empty()) r.id = r.songs[0].id, r.title = r.songs[0].title;
   } else if (r.title.empty()) r.title = r.songs[0].title;
   return r;
@@ -343,7 +358,7 @@ void Music::found() {
   if (out.starts_with("error") || out.empty()) {
     std::string why = out.size() > 6 ? out.substr(6, out.find('\n') - 6) : "";
     results_.clear();
-    trouble_ = !link_ ? "Could not search. Is there a network connection?" : "That link did not work" + (why.empty() ? "." : ": " + why);
+    trouble_ = !link_ ? "Could not search. Is there a network connection?" : (isLiked(youtubeLink(query_).list) ? "Could not get the songs you like" : "That link did not work") + (why.empty() ? "." : ": " + why);
     if (link_ && !open_ && say) say(trouble_);
     return;
   }
@@ -377,7 +392,10 @@ void Music::poll(double now) {
   if (cabin::read(find_)) found();
   if (cabin::read(refresh_)) {
     for (auto& k : kept_)
-      if (Record r = k.id == refreshed_ ? recordOf(refresh_.out, k.url) : Record{}; r.id == k.id && !r.songs.empty()) k = r, save(), dirty_ = true;
+      if (Record r = k.id == refreshed_ ? recordOf(refresh_.out, k.url) : Record{}; r.id == k.id && !r.songs.empty()) {
+        k = r, save(), dirty_ = true;
+        if (has_ && on_.id == r.id) renew(std::move(r));
+      }
   }
   if (cabin::read(fetch_)) {
     std::set<std::string> got;
@@ -442,8 +460,12 @@ void Music::edited(bool now) {
   if (youtubeLink(query_)) { if (now) look(query_); return; }
   if (query_.find("://") == std::string::npos && query_.size() > 1) findAt_ = now_ + (now ? 0 : .6);
 }
-int Music::count() const { return int(view_ == View::Records ? kept_.size() : view_ == View::Found ? results_.size() : has_ ? on_.songs.size() : 0); }
+int Music::count() const { return int(view_ == View::Records ? kept_.size() + !isKept("LM") : view_ == View::Found ? results_.size() : has_ ? on_.songs.size() : 0); }
 Music::Row Music::row(int i) const {
+  if (view_ == View::Records && i == int(kept_.size())) {  // not a record yet
+    static const Song likes{"LM", "Liked songs", "", 0};
+    return {"Your liked songs", "From YouTube Music, shuffled. Uses the login in your browser.", &likes, -1};
+  }
   if (view_ == View::Records) {
     auto& r = kept_[size_t(i)];
     return {r.title, r.songs.size() > 1 ? "Playlist, " + songs(r.songs.size()) : r.songs[0].by, &r.songs[0], r.songs.size() > 1 ? -1 : r.songs[0].secs};
@@ -453,6 +475,7 @@ Music::Row Music::row(int i) const {
 }
 bool Music::rowOn(int i) const {
   if (!has_) return false;
+  if (view_ == View::Records && i == int(kept_.size())) return false;
   return view_ == View::Records ? kept_[size_t(i)].id == on_.id : view_ == View::Songs ? order_[size_t(at_)] == i : results_[size_t(i)].id == song()->id;
 }
 void Music::choose(int i) {
@@ -467,7 +490,9 @@ void Music::primary() {
   if (sel_ < 0 && !copied_.empty()) { look(std::string(copied_)); return; }
   if (sel_ < 0 || sel_ >= count()) return;
   trouble_.clear();
-  if (view_ == View::Records) {
+  if (view_ == View::Records && sel_ == int(kept_.size())) {
+    if (find_.fd < 0) look(kLikedSongs);
+  } else if (view_ == View::Records) {
     play(size_t(sel_));
   } else if (view_ == View::Songs) {
     at_ = int(std::find(order_.begin(), order_.end(), sel_) - order_.begin()), fails_ = 0;
@@ -493,7 +518,7 @@ void Music::key(SDL_Scancode sc, const std::string& text) {
   else if (sc == SDL_SCANCODE_RIGHT) skip(1);
   else if (sc == SDL_SCANCODE_LEFT) skip(-1);
   else if (sc == SDL_SCANCODE_TAB) show(view_ == View::Records && has_ ? View::Songs : View::Records);
-  else if (sc == SDL_SCANCODE_DELETE) removing_ = view_ == View::Records && sel_ >= 0 && sel_ < count();
+  else if (sc == SDL_SCANCODE_DELETE) removing_ = view_ == View::Records && sel_ >= 0 && sel_ < int(kept_.size());
   else if (sc == SDL_SCANCODE_BACKSPACE) { if (!query_.empty()) chop(query_), edited(false); }
   else if (text == " " && query_.empty()) toggle();
   else if (!text.empty() && query_.size() < 200) query_ += text, edited(false);
@@ -531,7 +556,7 @@ Renderer::Tex Music::cover(Renderer& r, const Song& s) {
   Pic& p = pics_[s.id];
   std::string file = coverFile(s.id);
   p.real = !access(file.c_str(), R_OK);
-  if (!p.real && !failed_.count(s.id) && wanted_.size() < 60 && std::find(fetching_.begin(), fetching_.end(), s.id) == fetching_.end()) wanted_.push_back(s.id);
+  if (!p.real && s.id.size() == 11 && !failed_.count(s.id) && wanted_.size() < 60 && std::find(fetching_.begin(), fetching_.end(), s.id) == fetching_.end()) wanted_.push_back(s.id);
   r.paint(p.tex, 256, 256, [&](cairo_t* c) { square(c, p.real ? file : "", s, 256); });
   return p.tex;
 }
@@ -588,7 +613,7 @@ void Music::paintSide(cairo_t* c) {
   if (removing_ && sel_ >= 0 && sel_ < int(kept_.size())) {
     text("Take it off your wall?", 21, true, 1, 2);
     text(kept_[size_t(sel_)].title, 17, true, .9, 3);
-    text("It stays on YouTube. Paste the link again to get it back.", 15, false, .7, 3);
+    text(isLiked(kept_[size_t(sel_)].id) ? "You still like them on YouTube." : "It stays on YouTube. Paste the link again to get it back.", 15, false, .7, 3);
     double bw = (w - 10) / 2;
     button(c, x, kH - 112, bw, "Keep", "Esc", 0, [this] { removing_ = false; });
     button(c, x + bw + 10, kH - 112, bw, "Remove", "Enter", 2, [this] { primary(); });
@@ -657,7 +682,10 @@ void Music::paintSide(cairo_t* c) {
     put(c, t, 14, on, px, y + 8, pw, 1, 1);
     spots_.push_back({px, y, pw, 34, std::move(act)});
   };
-  pill(0, "Shuffle", shuffle_, [this] { shuffle_ = !shuffle_, mix(), save(); });
+  pill(0, "Shuffle", mixed_, [this] {
+    mixed_ = !mixed_, mix();
+    if (!isLiked(on_.id)) shuffle_ = mixed_, save();
+  });
   pill(1, "Repeat", repeat_, [this] { repeat_ = !repeat_, save(); });
   bool mine = isKept(on_.id);
   pill(2, mine ? "On your wall" : "+ Keep it", mine, [this] { if (!isKept(on_.id)) keep(on_); else if (say) say("It is on your wall already"); });
@@ -747,7 +775,7 @@ void Music::paintAll(cairo_t* c) {
   if (!trouble_.empty()) {
     cairo_set_source_rgb(c, 1, .60, .45);
     put(c, trouble_, 16, false, 60, n ? 590 : 340, kSide - 120, 3, 1);
-  } else if (!n && !asking) {
+  } else if ((!n || (view_ == View::Records && kept_.empty())) && !asking) {
     ink(c, .5);
     put(c, view_ == View::Songs ? "No record is on" : view_ == View::Found ? "Nothing found for \"" + query_ + "\"" : "No records yet. Every link you paste becomes one.", 17, false, 30, 360, kSide - 60, 2, 1);
   }
