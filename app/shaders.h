@@ -8,7 +8,7 @@ precision highp float; precision highp int;
 precision highp sampler2D;  // the default is low, which turns depth into steps
 precision highp sampler2DShadow; precision highp sampler2DArrayShadow; precision highp sampler3D;
 layout(std140,binding=0) uniform Frame{
-  mat4 vp,sunM; mat4 lampM[6]; vec4 lampPos[6],lampDir[6],lampCol[6];
+  mat4 vp,sunM; mat4 lampM[7]; vec4 lampPos[7],lampDir[7],lampCol[7];
   vec4 eye,right,up,fwd,sunDir,sunCol,sky,misc,tv,tvSize;
 };
 float h1(uint n){n=(n^(n>>15u))*2654435761u;n^=n>>13u;return float(n>>8)*(1./16777216.);}
@@ -92,7 +92,7 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
   vec3 h=normalize(sunDir.xyz+v);
   if(nl>0.) spec+=sunCol.rgb*s*nl*norm*pow(max(dot(n,h),0.),pw)*f0;
   bool in_=inside(p);
-  for(int i=0;i<6;i++){
+  for(int i=0;i<7;i++){
     if((i==5)==in_) continue;
     vec3 l,c=lampAt(i,p,gn,l,true); float k=dot(n,l);
     dif+=c*(max(k,0.)+through*max(-k,0.)*.6);
@@ -202,7 +202,7 @@ void main(){
     vec3 lit=skyBase(vec3(0,1,0))*.9+sunCol.rgb*.16+skyBase(normalize(vec3(sunDir.x,.06,sunDir.z)))*.35; c=mix(c,lit*mix(1.,.72,smoothstep(.6,1.,cl)),k);
   }
   for(int i=0;i<3;i++){  // mountains, far to near
-    float fi=float(i),x=a*(2.2+fi*1.7)+fi*9.; float r=(.215-.055*fi)*(fbm(vec2(x,fi*5.))*1.35)+.012;
+    float fi=float(i); float r=(.215-.055*fi)*(fbm(normalize(d.xz)*(2.2+fi*1.7)+fi*9.+3.)*1.35)+.012;
     if(e<r){vec3 m=mix(vec3(.30,.38,.40),vec3(.20,.30,.22),fi*.5)*(skyBase(vec3(0,1,0))*.8+sunCol.rgb*.12); c=mix(m,skyBase(vec3(d.x,.05,d.z)),.62-.17*fi);}
   }
   o=vec4(min(c,vec3(60))*tvSize.z,1);
@@ -238,7 +238,7 @@ vec3 seen(vec3 o,vec3 d){
   if(bc[hit].w>0.) return bk[hit].rgb*3.;
   vec3 p=o+d*t+n*.01; float nl=dot(n,sunDir.xyz); vec3 e=around(p,n);
   if(nl>0.) e+=sunCol.rgb*nl*sunAt(p+n*.03,0);
-  for(int i=0;i<6;i++){if((i==5)==inside(p))continue; vec3 l,c=lampAt(i,p,n,l,false); e+=c*max(dot(n,l),0.);}
+  for(int i=0;i<7;i++){if((i==5)==inside(p))continue; vec3 l,c=lampAt(i,p,n,l,false); e+=c*max(dot(n,l),0.);}
   vec3 k=bk[hit].rgb; return mix(vec3(dot(k,vec3(.3,.59,.11))),k,.42)*1.12*e;  // full colour would paint the white walls orange
 }
 void main(){

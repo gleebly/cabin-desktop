@@ -23,7 +23,7 @@ struct Lamp {
   float spread;        // half angle in radians
   bool outside = false;
 };
-constexpr int kLamps = 6;
+constexpr int kLamps = 7;
 const Lamp* lamps();
 
 void buildRoom(Mesh& m);

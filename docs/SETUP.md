@@ -7,8 +7,8 @@
         kwin polkit-kde-agent xdg-desktop-portal-gtk alacritty
     sudo pacman -S --needed vulkan-radeon btop flatpak paru   # optional
 
-Wayland protocol files are included in `protocols/`. GL must run on EGL (any
-current Mesa). Without a GPU render node Cabin falls back to shared memory.
+Wayland protocol files are included in `protocols/`. GL must run on EGL and
+offer OpenGL ES 3.1 (any current Mesa). Without a GPU render node Cabin falls back to shared memory.
 
 ## Installing the session
 
@@ -52,6 +52,8 @@ Read by Cabin:
 | Variable | Use |
 |---|---|
 | `CABIN_AUTH_AGENT` | password prompt program; default is KDE's |
+| `CABIN_SIMPLE` | `1` for simpler light on a slow GPU, `0` to force the full look |
+| `CABIN_HOUR` | fixed time of day for the light, such as `10` or `21.5`; default is the clock |
 | `CABIN_TERMINAL` | terminal for the Bazaar and Workbench; default is the first of kitty, foot, alacritty, konsole |
 
 The keyboard layout is taken from KWin, or from the desktop outside.

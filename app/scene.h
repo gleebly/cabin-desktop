@@ -6,6 +6,7 @@
 #include <string>
 
 #include "mesh.h"
+#include "room.h"
 
 namespace cabin {
 
@@ -57,8 +58,8 @@ class Scene {
   View view_{};
 
   struct alignas(16) Frame {  // std140, mirrored in the shaders
-    float vp[16], sunM[16], lampM[6][16];
-    float lampPos[6][4], lampDir[6][4], lampCol[6][4];  // dir.w: cosine of the spread
+    float vp[16], sunM[16], lampM[kLamps][16];
+    float lampPos[kLamps][4], lampDir[kLamps][4], lampCol[kLamps][4];  // dir.w: cosine of the spread
     float eye[4], right[4], up[4], fwd[4];              // right and up are scaled to the view edges
     float sunDir[4], sunCol[4];
     float sky[4];   // day, dusk, night, exposure

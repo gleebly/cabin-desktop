@@ -2,7 +2,7 @@
 
 | Part | State |
 |---|---|
-| Room, player, TV, shelf with real icons | Done, with grey-box art |
+| Room, player, TV, shelf with real icons | Done: modelled room, light by time of day |
 | Wayland apps on the TV | Done: Firefox, Alacritty, Konsole, KWrite |
 | X11 apps and games | Done: Firefox on X11, OpenGL, Vulkan, SDL. Steam and Proton not tried yet |
 | Walk / Focus / Fullscreen | Done |
@@ -22,14 +22,12 @@
 5. Screen sharing, input methods, HiDPI scaling.
 6. Tray icons for old X11 programs that predate StatusNotifierItem.
 
-## Later: the real room
+## Later: the room
 
-1. Spike: one live window texture in Godot through a DMA-BUF import. If it cannot
-   hold 4K at the display's refresh rate, stay with the custom renderer.
-2. Model the room from the floor plan. Animate cases from shelf to table.
-3. Shopkeeper with package cards in place of the terminal, with libalpm for reading
+1. Animate cases from shelf to table, and the shopkeeper.
+2. Shopkeeper with package cards in place of the terminal, with libalpm for reading
    and a polkit helper for installs. The desktop itself never runs as root.
-4. Live terminals on the workbench monitors.
+3. Live terminals on the workbench monitors, which show load and system facts today.
 
 ## Differences from the floor plan image
 

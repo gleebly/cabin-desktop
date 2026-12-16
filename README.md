@@ -6,7 +6,12 @@ the coffee table, and the TV is a real Wayland display.
 ![The room](docs/img/room.png)
 
 It is a login session, not an app inside another desktop: choose **Cabin** at the
-login screen and you wake up in the room. The room is still grey-box geometry.
+login screen and you wake up in the room. Light
+follows the clock: sun through the patio doors by day, lamps and stars at night.
+
+| ![Sunset](docs/img/sunset.png) | ![Night](docs/img/night.png) |
+|---|---|
+| ![The shelf](docs/img/shelf.png) | ![The Bazaar](docs/img/bazaar.png) |
 
     make && sudo make install     # adds Cabin to the login screen, changes nothing else
     sudo make uninstall           # takes it away again

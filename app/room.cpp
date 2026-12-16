@@ -147,14 +147,14 @@ void outdoors(Mesh& m) {
       for (int k = 0; k < 4; ++k) { float x = warp(xi + (k & 1)), z = warp(zi + (k >> 1)); p[k] = {x, height(x, z), z}; }
       if (std::fabs(p[0].x) < 6 && std::fabs(p[3].x) < 6 && std::fabs(p[0].z) < 3.5f && std::fabs(p[3].z) < 3.5f) continue;  // under the house
       V3 n0 = unit(cross(p[2] - p[0], p[1] - p[0])), n1 = unit(cross(p[2] - p[1], p[3] - p[1]) * -1);
-      m.tri(p[0], p[1], p[2], n0.y < 0 ? n0 * -1 : n0, {.43f, .52f, .32f}, kGrass), m.tri(p[1], p[3], p[2], n1.y < 0 ? n1 * -1 : n1, {.43f, .52f, .32f}, kGrass);
+      m.tri(p[0], p[1], p[2], n0.y < 0 ? n0 * -1 : n0, {.40f, .45f, .30f}, kGrass), m.tri(p[1], p[3], p[2], n1.y < 0 ? n1 * -1 : n1, {.40f, .45f, .30f}, kGrass);
     }
   for (int k = 0; k < 9000; ++k) {  // grass around the deck
     float x = d(-14, 6), z = k % 4 ? d(-17, -7.4f) : d(6.5f, 12);
     if (z > -10 && std::fabs(x + 4.2f - std::sin((-8.3f - z) / .85f * .8f) * .5f) < .42f) continue;
     float y = height(x, z), h = d(.09f, .24f), a = d(0, 2 * kPi), w = .012f;
     V3 s{std::cos(a) * w, 0, std::sin(a) * w}, t{d(-.06f, .06f), h, d(-.06f, .06f)}, p{x, y, z};
-    m.tri(p - s, p + s, p + t, {0, 1, 0}, {d(.40f, .54f), d(.52f, .66f), d(.28f, .38f)}, kGrass);
+    m.tri(p - s, p + s, p + t, {0, 1, 0}, {d(.40f, .52f), d(.48f, .60f), d(.28f, .36f)}, kGrass);
   }
   for (int k = 0; k < 90; ++k) {  // pines
     float a = d(0, 2 * kPi), r = k < 26 ? d(15, 24) : d(24, 62), x = std::cos(a) * r, z = std::sin(a) * r - 2, h = d(4, 9) * (k < 26 ? .8f : 1), y = height(x, z);
@@ -446,13 +446,14 @@ const Lamp* lamps() {
       {{5.0f, 2.80f, 2.1f}, {.25f, -1, 0}, V3{1, .88f, .72f} * 2.6f, 1.05f},  // workbench
       {{2.12f, .88f, kZ1 - .25f}, {0, -1, -.35f}, warm * .9f, 1.25f},   // lamp on the cabinet
       {{-4.2f, 2.55f, -4.45f}, {0, -1, -.35f}, warm * 3.0f, 1.15f, true},  // patio
+      {{-3.7f, 2.78f, 3.25f}, {-.05f, -1, .18f}, warm * 2.2f, 1.02f},   // by the front door
   };
   return l;
 }
 
 void buildRoom(Mesh& m) {
   shell(m), outdoors(m), tvWall(m), lounge(m), shelving(m), bazaar(m), workbench(m), frontWall(m);
-  for (int k : {0, 1, 3}) {  // downlights
+  for (int k : {0, 1, 3, 6}) {  // downlights
     V3 p = lamps()[k].pos;
     if (k == 1) {  // a track spot, turned to the shelf
       m.tube({p.x + .02f, kCeil, p.z}, {p.x + .02f, p.y + .10f, p.z}, .010f, .010f, kIron, kSatin, 8), m.tube({p.x + .09f, p.y + .10f, p.z}, {p.x + .012f, p.y + .015f, p.z}, .045f, .055f, kIron, kSatin, 20);

@@ -50,13 +50,32 @@ becomes relevant for the reverse: letting apps screen-share the TV.
 **Language and engine.** The prototype is C++20 on libwayland-server, SDL3 and
 GLES 3. The trade-offs for the next stage:
 
-- *Godot 4* is the best fit for the final room (editor, lighting, animation). The
-  core can be wrapped as a GDExtension. The work is texture sharing: Godot
+- *Godot 4* would add an editor and animation tools. Since the room got its own
+  renderer (below) it is no longer needed for the look. The core can be wrapped as a GDExtension. The work is texture sharing: Godot
   renders with Vulkan, so the flattened window texture must be exported as a
   DMA-BUF and imported through `RenderingDevice`, with explicit sync. Prove that
   in isolation before moving art across.
 - *Smithay* or *wlroots* could replace the hand-written protocol code if it becomes
   a burden. The interface in `core/compositor.h` is small so that stays possible.
+
+## The room
+
+`room.cpp` builds the furniture in code, `mesh.cpp` has the shapes it uses, and
+`scene.cpp` with `shaders.h` light it. Nothing is loaded from disk, and wood,
+cloth and grass are computed in the shader, so there are no textures to install.
+
+- **Sun, moon and lamps** cast shadows from shadow maps, drawn again only when
+  something moves or a minute has passed.
+- **Bounced light** comes from a 26 x 8 x 17 grid of points. A compute shader
+  follows rays from each point to the boxes of the room. It settles over some 70
+  frames after a change and then costs nothing.
+- **Corners, sunbeams and glow** are separate passes at reduced size.
+- **The app picture skips all of that**: its pixels are marked, and the last pass
+  shows them unchanged, so text on the TV stays exact. Fullscreen draws no room.
+
+On a Radeon RX 7800 XT a frame takes 1.0 ms of GPU time at 1080p and 4.0 ms at 4K.
+Software rendering uses a simple mode without bounced light, corner shadows and
+edge smoothing.
 
 ## Data flow
 
