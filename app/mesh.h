@@ -8,7 +8,7 @@
 namespace cabin {
 
 // Surface looks; the numbers are known to the shader in scene.cpp.
-enum Material { kPaint = 0, kPlanks = 1, kWood = 2, kFabric = 3, kRug = 4, kSatin = 5, kLeaf = 6, kGlow = 7, kGrass = 8, kBoards = 9, kGloss = 10, kCard = 11, kFire = 12 };
+enum Material { kPaint = 0, kPlanks = 1, kWood = 2, kFabric = 3, kRug = 4, kSatin = 5, kLeaf = 6, kGlow = 7, kGrass = 8, kBoards = 9, kGloss = 10, kCard = 11, kFire = 12, kFacet = 13 };
 
 struct Vtx {
   V3 p, n, c;
@@ -37,6 +37,7 @@ class Mesh {
   void leaf(V3 base, float dir, float rise, float len, float width, float droop, V3 color, Material m = kLeaf);
   void tri(V3 a, V3 b, V3 c, V3 n, V3 color, Material m);
   void patch(const V3 (&p)[3], const V3 (&n)[3], const V3 (&c)[3], Material m);  // a triangle that blends normals and colours
+  Vtx placed(Vtx a) const { a.p = o_ + turn(a.p), a.n = turn(a.n); return a; }  // a finished corner, moved by at()
   void clear() { v.clear(), i.clear(), blockers.clear(); }
   bool block = true;  // whether large boxes also block bounced light
 

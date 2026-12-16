@@ -67,10 +67,13 @@ out vec3 wp,col; centroid out vec3 wn; out vec2 uv; flat out int mat;
 invariant gl_Position;  // drawn twice, first for depth alone
 void main(){
   wp=p;wn=n;col=c;mat=int(m.x);uv=m.yz;
-  if(p.y>.95&&abs(p.x-5.)<.34&&abs(p.z+2.65)<.24){  // the shopkeeper breathes, and looks at who is there
-    vec3 k=vec3(5.,0.,-2.65),d=eye.xyz-k; float b=sin(misc.x*1.5); wp.z+=.0035*b*smoothstep(.95,1.2,p.y); wp.y+=.0025*b*smoothstep(1.0,1.35,p.y);
-    float near=1.-smoothstep(4.5,6.5,length(d)),a=clamp(atan(d.x,d.z),-.95,.95)*near+.05*sin(misc.x*.37)+(1.-near)*.35*sin(misc.x*.21);
-    a*=smoothstep(1.40,1.47,p.y); float s=sin(a),o=cos(a); vec3 q=wp-k; wp=k+vec3(q.x*o+q.z*s,q.y,-q.x*s+q.z*o); wn=vec3(n.x*o+n.z*s,n.y,-n.x*s+n.z*o);
+  float f=fract(m.x);
+  if(f>.05){  // the shopkeeper breathes, blinks, and looks at who is there. f tells how much a corner follows the head, see keeper.cpp
+    vec3 k=vec3(5.,0.,-2.675),d=eye.xyz-k; float b=sin(misc.x*1.5),y=p.y-.07;
+    if(f>.95){float t=mod(misc.x,4.7),u=mod(misc.x,13.1),shut=max(1.-smoothstep(.04,.11,abs(t-.2)),1.-smoothstep(.04,.11,abs(u-.5))); wp.y-=m.y*shut*.9; f=.9;}
+    wp.z+=.0035*b*smoothstep(.95,1.2,y); wp.y+=.0025*b*smoothstep(1.0,1.35,y);
+    float near=1.-smoothstep(4.5,6.5,length(d)),a=clamp(atan(d.x,d.z),-.85,.85)*near+.05*sin(misc.x*.37)+(1.-near)*.35*sin(misc.x*.21);
+    a*=(f-.1)*1.25; float s=sin(a),o=cos(a); vec3 q=wp-k; wp=k+vec3(q.x*o+q.z*s,q.y,-q.x*s+q.z*o); wn=vec3(n.x*o+n.z*s,n.y,-n.x*s+n.z*o);
   }
   if((mat==6||mat==8)&&p.z<-4.3&&abs(p.x)<15.&&p.z>-18.){  // a light breeze in the garden
     float k=clamp(p.y+.36,0.,1.5); wp.xz+=vec2(sin(misc.x*1.3+p.x*1.7+p.z),cos(misc.x*1.1+p.z*1.5))*.018*k*k;}
@@ -200,6 +203,7 @@ void main(){
   else if(mat==6){c*=mix(.78,1.12,noise(uv*vec2(160.,60.)))*(1.-.22*smoothstep(.0035,0.,abs(uv.x))); rough=.62; f0=.04; through=.45; if(!inside(wp)&&dist>9.){c*=mix(.55,1.35,noise(vec2(atan(wn.x,wn.z)*9.,wp.y*7.)))*mix(.8,1.1,noise(wp.xy*2.3+wp.z)); rough=.95; f0=.01;}}
   else if(mat==8){c*=mix(.72,1.2,fbm(wp.xz*.45))*mix(.86,1.08,noise(wp.xz*5.)); if(dist<30.) c*=mix(1.,mix(.72,1.18,noise(wp.xz*vec2(46.,38.))),clamp(1.6-dist*.08,0.,1.)); c*=mix(vec3(1),vec3(1.16,1.04,.66),smoothstep(.45,.75,fbm(wp.xz*.17+9.))); through=.5; rough=1.; f0=.0;}
   else if(mat==10){rough=.22;f0=.045;}
+  else if(mat==13){rough=.72;f0=.03;}  // the shopkeeper's flat facets
   else if(mat==11){c*=mix(.94,1.04,noise(uv*vec2(260.,30.)));rough=.8;}
   else if(mat==0&&!inside(wp)&&abs(gn.y)<.5&&abs(wp.x)<6.75&&wp.z>-4.25&&wp.z<4.45&&(abs(gn.x)>.9?abs(wp.x)>6.65:wp.z<-4.15||wp.z>4.35)){  // the house has timber siding
     float s=fract(wp.y/.17),al=abs(gn.x)>.5?wp.z:wp.x,row=floor(wp.y/.17),b=floor((al+h2(vec2(row,1.))*3.)/3.2),id=h2(vec2(row,b)); vec2 w=vec2(wp.y*.8+id*9.,al*.4+id*31.);

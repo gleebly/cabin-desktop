@@ -13,6 +13,10 @@ follows the clock: sun through the patio doors by day, lamps and stars at night.
 |---|---|
 | ![The shelf](docs/img/shelf.png) | ![The Bazaar](docs/img/bazaar.png) |
 
+Programs come from the Bazaar, where the shopkeeper turns to whoever walks up to the counter:
+
+![The shopkeeper behind the counter](docs/img/shopkeeper.png)
+
 The record player plays YouTube. Copy a link to a song or a playlist, paste it at the
 player, and it becomes a record on your wall with its cover on the sleeve and the disc:
 

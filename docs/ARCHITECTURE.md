@@ -64,6 +64,11 @@ GLES 3. The trade-offs for the next stage:
 `scene.cpp` with `shaders.h` light it. Nothing is loaded from disk, and wood,
 cloth and grass are computed in the shader, so there are no textures to install.
 
+`keeper.cpp` builds the shopkeeper: some 3000 flat facets, each a slightly different
+shade. The fraction of a corner's material number tells the vertex shader how much
+that corner follows the head (.1 not at all, .9 fully, .97 an eye that blinks), so
+breathing, looking around and blinking cost no new geometry.
+
 - **Sun, moon and lamps** cast shadows from shadow maps, drawn again only when
   something moves or a minute has passed.
 - **Bounced light** comes from a 26 x 8 x 17 grid of points. A compute shader

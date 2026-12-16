@@ -1,5 +1,7 @@
 #include "room.h"
 
+#include "keeper.h"
+
 #include <algorithm>
 
 namespace cabin {
@@ -358,32 +360,6 @@ void shelving(Mesh& m) {
   }
 }
 
-void keeper(Mesh& m) {  // the shopkeeper, arms folded
-  m.at({5.0f, 0, -2.65f}, 0);
-  V3 skin{.87f, .67f, .54f}, shirt{.90f, .86f, .78f}, apron{.46f, .33f, .24f}, hair{.34f, .22f, .14f};
-  m.lathe({0, 0, 0}, {{.15f, .5f}, {.17f, .9f}, {.18f, 1.0f}}, {.30f, .33f, .40f}, kFabric, 18);
-  m.ball({0, 1.17f, 0}, {.20f, .28f, .125f}, shirt, kFabric, 24), m.ball({0, 1.33f, 0}, {.215f, .11f, .105f}, shirt, kFabric, 24);
-  m.ball({0, 1.10f, .025f}, {.172f, .26f, .12f}, apron, kFabric, 24), m.box({0, 1.28f, .115f}, {.20f, .16f, .02f}, apron, kFabric, .008f);
-  for (float s : {-1.f, 1.f}) {
-    m.tube({s * .09f, 1.35f, .12f}, {s * .075f, 1.44f, .02f}, .012f, .012f, apron, kFabric, 6);
-    m.ball({s * .200f, 1.345f, 0}, {.062f, .062f, .060f}, shirt, kFabric), m.tube({s * .212f, 1.345f, 0}, {s * .25f, 1.13f, .06f}, .054f, .047f, shirt, kFabric, 14);
-    m.ball({s * .25f, 1.12f, .065f}, {.05f, .05f, .05f}, shirt, kFabric);
-    m.tube({s * .25f, 1.12f, .07f}, {s * -.03f, 1.15f + s * .022f, .175f}, .043f, .032f, skin, kPaint, 12);
-    m.ball({s * -.08f, 1.16f + s * .022f, .172f}, {.05f, .032f, .024f}, skin);
-  }
-  m.tube({0, 1.39f, 0}, {0, 1.49f, .005f}, .048f, .046f, skin, kPaint, 14);
-  m.ball({0, 1.575f, .01f}, {.083f, .112f, .094f}, skin, kPaint, 28);
-  m.ball({0, 1.565f, .104f}, {.014f, .020f, .016f}, skin);
-  m.ball({0, 1.628f, -.016f}, {.092f, .085f, .096f}, hair, kFabric, 24), m.ball({.025f, 1.672f, .055f}, {.07f, .032f, .045f}, hair, kFabric), m.ball({-.05f, 1.66f, .05f}, {.04f, .034f, .042f}, hair, kFabric);
-  for (float s : {-1.f, 1.f}) {
-    m.ball({s * .084f, 1.57f, .005f}, {.012f, .024f, .016f}, skin);
-    m.ball({s * .032f, 1.588f, .093f}, {.012f, .009f, .008f}, {.95f, .94f, .92f}, kGloss), m.ball({s * .032f, 1.588f, .099f}, {.006f, .007f, .005f}, {.18f, .12f, .09f}, kGloss);
-    m.tube({s * .016f, 1.606f, .099f}, {s * .047f, 1.613f, .088f}, .004f, .003f, hair, kPaint, 5);
-    m.tube({s * .000f, 1.522f, .0955f}, {s * .026f, 1.534f, .087f}, .0035f, .002f, {.68f, .40f, .34f}, kPaint, 5);
-  }
-  m.at({});
-}
-
 void bazaar(Mesh& m) {
   auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kPaint, float r = .006f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
   V3 w{.68f, .50f, .35f}, card{.78f, .61f, .42f};
@@ -436,7 +412,7 @@ void bazaar(Mesh& m) {
   // Sign board on chains
   b(4.97f, 2.23f, -1.50f, 1.16f, .38f, .04f, {.26f, .17f, .11f}, kWood, .01f);
   for (float x : {4.52f, 5.42f}) m.tube({x, 2.42f, -1.50f}, {x, 2.50f, -1.51f}, .007f, .007f, kIron, kSatin, 6);
-  keeper(m);
+  m.at(kKeeper), keeper(m), m.at({});
 }
 
 void workbench(Mesh& m) {
