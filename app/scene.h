@@ -54,6 +54,10 @@ class Scene {
   static constexpr int kGlowLevels = 6;
   GLuint msFbo_ = 0, msColor_ = 0, msDepth_ = 0, fbo_ = 0, color_ = 0, depthTex_ = 0;
   GLuint half_[2] = {}, halfFbo_[2] = {}, glow_[kGlowLevels] = {}, glowFbo_[kGlowLevels] = {};
+  GLuint mirror_ = 0, soft_ = 0, mirTex_[2] = {}, mirFbo_[2] = {};
+  GLint uSoftStep_ = 0;
+  V3 fire_;  // its light without the flicker
+  int levels_ = 1;
   GLint uPic_[6], uDepthVp_, uBounce_[3], uBlurStep_, uDown_[2], uUp_, uAo_;
   View view_{};
 
@@ -65,6 +69,7 @@ class Scene {
     float sky[4];   // day, dusk, night, exposure
     float misc[4];  // seconds, simple, width, height
     float tv[4], tvSize[4];
+    float was[16];  // vp of the frame before, all zero if there is none
   } f_{};
 };
 

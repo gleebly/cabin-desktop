@@ -185,6 +185,7 @@ class Cabin {
   int stocked = 0;
   float lift = 0, hour = -1;  // of the case looked at; fixed time of day if >= 0
   Target lifted;
+  struct { V3 from; double start = -9; } flight[SlotTable::kSlots];  // cases on their way to the table
   std::string clockText;
   int w = 0, h = 0;
   Camera body{{-3.9f, 1.65f, 3.5f}, .48f, -.05f};
@@ -401,6 +402,16 @@ class Cabin {
     say("No terminal found; set CABIN_TERMINAL");
   }
   void launchApp(const DesktopApp& a) {
+    bool had[SlotTable::kSlots];
+    for (int i = 0; i < SlotTable::kSlots; ++i) had[i] = bool(table.slots[i]);
+    runApp(a);
+    for (int i = 0; i < SlotTable::kSlots; ++i)  // its case flies from the shelf to the table
+      if (!had[i] && table.slots[i])
+        for (int b = 0; b < kShelves; ++b)
+          for (int n = 0; n < kPerPage && page[b] * kPerPage + n < int(bays[b].size()); ++n)
+            if (apps[size_t(bays[b][page[b] * kPerPage + n])].id == a.id) flight[i] = {casePos(b, n) + V3{.09f, 0, 0}, now()};
+  }
+  void runApp(const DesktopApp& a) {
     auto argv = execToArgv(a);
     if (a.terminal && !argv.empty()) launchInTerminal(a.name, argv, a.path, a.icon);
     else launch(a.name, argv, a.path, a.icon);
@@ -1202,7 +1213,9 @@ class Cabin {
     for (int p : page) mixIn(size_t(p));
     for (auto& s : table.slots) mixIn(s ? std::hash<std::string>{}(s->name) : 0);
     mixIn(table.waiting.size()), mixIn(size_t(table.active + 1)), mixIn(tray.items().size());
+    for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(flown(i) < 1);
     size_t shape = key;
+    for (int i = 0; i < SlotTable::kSlots; ++i) mixIn(size_t(flown(i) * 1000));
     mixIn(size_t(lift * 100)), mixIn(size_t(lifted.i) * 8 + size_t(lifted.kind));
     if (key == movingKey) return;
     static size_t shapeWas = 0;
@@ -1224,7 +1237,12 @@ class Cabin {
       bool act = table.active == i;
       moving.box({p.x, .0885f, p.z}, {.262f, .006f, .362f}, act ? V3{.30f, 1, .55f} : V3{.10f, .42f, .24f}, kGlow, .002f);
       moving.box({p.x, .0895f, p.z}, {.246f, .007f, .346f}, {.17f, .12f, .09f}, kGloss, .002f);
-      if (table.slots[i]) moving.box(slotCase(i), {.228f, .022f, .312f}, hashColor(table.slots[i]->name) * .55f, kGloss, .005f);
+      if (!table.slots[i]) continue;
+      Pose q = casePose(i);
+      size_t first = moving.v.size();
+      moving.box({}, {q.w, q.h, .022f}, hashColor(table.slots[i]->name) * .55f, kGloss, .005f);
+      auto turn = [&](V3 a) { return q.r * a.x + q.u * a.y + cross(q.r, q.u) * a.z; };
+      for (size_t k = first; k < moving.v.size(); ++k) moving.v[k].p = q.c + turn(moving.v[k].p), moving.v[k].n = turn(moving.v[k].n);
     }
     for (size_t i = 0; i < std::min<size_t>(table.waiting.size(), 8); ++i)  // the waiting pile
       moving.at({.2f, .1f + float(i) * .023f, -.42f}, .12f * float(i % 3) - .1f), moving.box({}, {.31f, .02f, .2f}, hashColor(table.waiting[i].name) * .7f, kGloss, .004f);
@@ -1244,6 +1262,15 @@ class Cabin {
   V3 slotCase(int i) const {
     V3 p = slotPos(i);
     return {p.x, .106f + (lifted.kind == Hit::Slot && lifted.i == i ? .045f * lift : 0), p.z};
+  }
+  float flown(int i) const { return std::clamp(float(now() - flight[i].start) / .95f, 0.f, 1.f); }
+  struct Pose { V3 c, r, u; float w, h; };
+  Pose casePose(int i) const {  // of a slot's case: upright at the shelf, flat on the table, an arc between
+    float t = flown(i), k = t * t * (3 - 2 * t);
+    Pose p{mix(flight[i].from, slotCase(i), k), {k, 0, k - 1}, {0, 1 - k, -k}, mix(.150f, .228f, k), mix(.212f, .312f, k)};
+    p.c.y += .9f * k * (1 - k);
+    p.r = t < 1 ? unit(p.r + V3{0, .35f * std::sin(k * 3.1416f), 0}) : p.r, p.u = unit(p.u - p.r * dot(p.u, p.r));
+    return p;
   }
   static V3 tint(int b) {
     static const V3 t[kShelves] = {{.95f, .50f, .10f}, {.12f, .42f, .92f}, {.92f, .16f, .16f}, {.50f, .24f, .86f}, {.08f, .68f, .32f}, {.78f, .22f, .72f}};
@@ -1281,9 +1308,10 @@ class Cabin {
     }
     for (int i = 0; i < SlotTable::kSlots; ++i) {
       V3 p = slotPos(i);
-      if (auto& s = table.slots[i])
-        scene.picture(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1), s->icon).id, slotCase(i) + V3{0, .0115f, 0}, {.111f, 0, 0}, {0, 0, -.153f}, Scene::Lit, V3{1, 1, 1} * (s->window ? 1 : .35f));
-      else {
+      if (auto& s = table.slots[i]) {
+        Pose q = casePose(i);
+        scene.picture(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1), s->icon).id, q.c + cross(q.r, q.u) * .0115f, q.r * (q.w / 2 - .003f), q.u * (q.h / 2 - .003f), Scene::Lit, V3{1, 1, 1} * (s->window || flown(i) < 1 ? 1 : .35f));
+      } else {
         auto t = r.text(std::to_string(i + 1), 64);
         scene.picture(t.id, {p.x, .0938f, p.z}, {.085f * float(t.w) / float(t.h), 0, 0}, {0, 0, -.085f}, Scene::Glow, V3{1, 1, 1} * .8f);
       }

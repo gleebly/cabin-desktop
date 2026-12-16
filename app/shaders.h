@@ -8,8 +8,9 @@ precision highp float; precision highp int;
 precision highp sampler2D;  // the default is low, which turns depth into steps
 precision highp sampler2DShadow; precision highp sampler2DArrayShadow; precision highp sampler3D;
 layout(std140,binding=0) uniform Frame{
-  mat4 vp,sunM; mat4 lampM[7]; vec4 lampPos[7],lampDir[7],lampCol[7];
+  mat4 vp,sunM; mat4 lampM[8]; vec4 lampPos[8],lampDir[8],lampCol[8];
   vec4 eye,right,up,fwd,sunDir,sunCol,sky,misc,tv,tvSize;
+  mat4 was;
 };
 float h1(uint n){n=(n^(n>>15u))*2654435761u;n^=n>>13u;return float(n>>8)*(1./16777216.);}
 float h2(vec2 p){ivec2 i=ivec2(floor(p));return h1(uint(i.x)*1597334673u^uint(i.y)*3812015801u);}
@@ -65,6 +66,11 @@ layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) i
 out vec3 wp,col; centroid out vec3 wn; out vec2 uv; flat out int mat;
 void main(){
   wp=p;wn=n;col=c;mat=int(m.x);uv=m.yz;
+  if(p.y>.95&&abs(p.x-5.)<.34&&abs(p.z+2.65)<.24){  // the shopkeeper breathes, and looks at who is there
+    vec3 k=vec3(5.,0.,-2.65),d=eye.xyz-k; float b=sin(misc.x*1.5); wp.z+=.0035*b*smoothstep(.95,1.2,p.y); wp.y+=.0025*b*smoothstep(1.0,1.35,p.y);
+    float near=1.-smoothstep(4.5,6.5,length(d)),a=clamp(atan(d.x,d.z),-.95,.95)*near+.05*sin(misc.x*.37)+(1.-near)*.35*sin(misc.x*.21);
+    a*=smoothstep(1.40,1.47,p.y); float s=sin(a),o=cos(a); vec3 q=wp-k; wp=k+vec3(q.x*o+q.z*s,q.y,-q.x*s+q.z*o); wn=vec3(n.x*o+n.z*s,n.y,-n.x*s+n.z*o);
+  }
   if((mat==6||mat==8)&&p.z<-4.3&&abs(p.x)<15.&&p.z>-18.){  // a light breeze in the garden
     float k=clamp(p.y+.36,0.,1.5); wp.xz+=vec2(sin(misc.x*1.3+p.x*1.7+p.z),cos(misc.x*1.1+p.z*1.5))*.018*k*k;}
   gl_Position=vp*vec4(wp,1);
@@ -78,6 +84,11 @@ void main(){})";
 // Shared by meshes and pictures: the whole reflected light for one surface.
 inline const char* kShade = R"(
 layout(binding=1) uniform sampler2D tvTex;
+layout(binding=8) uniform sampler2D mirrored;  // of the frame before, see kMirrorFS
+vec4 mirror(vec3 p){
+  vec4 q=was*vec4(p,1); if(misc.y>.5||q.w<.05||was[3][3]==0.) return vec4(0);
+  vec2 u=q.xy/q.w*.5+.5; return any(lessThan(u,vec2(0)))||any(greaterThan(u,vec2(1)))?vec4(0):textureLod(mirrored,u,0.);
+}
 vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
   vec3 v=normalize(eye.xyz-p),r=reflect(-v,n); float nv=max(dot(n,v),.02);
   float pw=2./(rough*rough*rough*rough+.0005),norm=(pw+2.)*.125;
@@ -92,11 +103,11 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
   vec3 h=normalize(sunDir.xyz+v);
   if(nl>0.) spec+=sunCol.rgb*s*nl*norm*pow(max(dot(n,h),0.),pw)*f0;
   bool in_=inside(p);
-  for(int i=0;i<7;i++){
+  for(int i=0;i<8;i++){
     if((i==5)==in_) continue;
     vec3 l,c=lampAt(i,p,gn,l,true); float k=dot(n,l);
     dif+=c*(max(k,0.)+through*max(-k,0.)*.6);
-    if(k>0.) spec+=c*k*norm*pow(max(dot(n,normalize(l+v)),0.),pw)*f0;
+    if(k>0.&&i!=7) spec+=c*k*norm*pow(max(dot(n,normalize(l+v)),0.),pw)*f0;
   }
   if(in_){
     if(p.x<-6.02&&p.z>-2.97&&p.z<3.45&&p.y>.55&&p.y<2.2){  // the light strip above each shelf row
@@ -119,13 +130,14 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
       }
       t=(-4.1-p.z)/r.z; q=p+r*t; float b=blur*t*.35+.02;
       float a=smoothstep(-5.25-b,-5.25+b,q.x)*(1.-smoothstep(-3.15-b,-3.15+b,q.x))*(1.-smoothstep(2.25-b,2.25+b,q.y));
-      ref=mix(ref,skyBase(normalize(vec3(r.x,max(r.y,.03),r.z))),a);
+      ref=mix(ref,skyBase(normalize(vec3(r.x,max(r.y,.03),r.z)))*tvSize.z,a);
     }
     if(r.y>.02){
       float t=(2.95-p.y)/r.y; vec3 q=p+r*t; float b=blur*t*.35+.02;
       float a=smoothstep(-1.-b,-1.+b,q.x)*(1.-smoothstep(1.-b,1.+b,q.x))*smoothstep(-1.75-b,-1.75+b,q.z)*(1.-smoothstep(-.35-b,-.35+b,q.z));
-      ref=mix(ref,skyBase(r),a);
+      ref=mix(ref,skyBase(r)*tvSize.z,a);
     }
+    if(rough<.6&&gn.y>.9){vec4 m=mirror(p); ref=ref*(1.-m.a)+m.rgb;}
     spec+=ref*fr;
   } else spec+=skyBase(vec3(r.x,abs(r.y),r.z))*fr*.6;
   return alb*dif+spec;
@@ -145,7 +157,16 @@ vec3 tilt(vec3 n,float h,float k){  // bumps from a height
   return c>.6?r:n;  // false, also for not-a-number: an edge, where heights jump
 }
 void main(){
-  if(mat==7){o=vec4(col*2.4/sky.w,1);return;}
+  if(mat==7){o=vec4(col*2.4*(inside(wp)?1.:mix(1.5,.3,sky.x))/sky.w,1);return;}
+  if(mat==12){  // the fire in the stove
+    vec2 q=vec2(uv.x/.2,(uv.y-.44)/.36); float t=misc.x;
+    float big=fbm(vec2(q.x*2.+3.,q.y*1.5-t*1.3)),fine=fbm(vec2(q.x*5.,q.y*3.2-t*2.7));
+    float tall=(.45+.75*noise(vec2(q.x*2.6+t*.25,t*1.1)))*(1.-q.x*q.x*.75);
+    float f=clamp((tall*(.45+1.0*big)-q.y+(fine-.45)*.55)*2.2,0.,1.)*smoothstep(1.02,.75,abs(q.x));
+    vec3 c=mix(vec3(.55,.05,.005),vec3(1.,.28,.03),smoothstep(.0,.45,f)); c=mix(c,vec3(1.,.66,.22),smoothstep(.45,1.,f));
+    float ember=smoothstep(.22,.0,q.y)*(.5+.5*noise(vec2(q.x*14.,q.y*9.+t*.6)));
+    o=vec4((c*f*3.2+vec3(.9,.13,.01)*ember+vec3(.012,.008,.006))/sky.w,1); return;
+  }
   vec3 gn=normalize(wn); bool thin=mat==6||mat==8;
   if(thin&&!gl_FrontFacing&&mat==6) gn=dot(gn,eye.xyz-wp)<0.?-gn:gn;
   vec3 n=gn,c=col; float rough=.85,f0=.03,through=0.;
@@ -160,7 +181,7 @@ void main(){
     c*=mix(1.,mix(.86,1.05,g),.35+.65*near)*mix(1.,mix(.88,1.06,fine),near);
     float w=mat==9?.004:.0018,seam=smoothstep(0.,max(w,px*1.6),min(e.x,e.y)); float far=clamp(w*1.7/max(px,1e-5),0.,1.);
     c*=mix(1.,mix(.28,1.,seam),far);
-    rough=mix(.36,.50,g*.5+fine*.5); if(mat==9||gn.y<.5||!inside(wp)) rough=.68; f0=.04;
+    rough=mix(.27,.42,g*.5+fine*.5); if(mat==9||gn.y<.5||!inside(wp)) rough=.68; f0=.04;
     n=tilt(gn,(smoothstep(0.,.006,min(e.x,e.y))*.0012*smoothstep(.35,1.,near)+g*.00010*near),1.);
   }else if(mat==2){
     float near=clamp(.003/max(px,1e-5),0.,1.),g=grain(uv),fine=noise(uv*vec2(420.,14.));
@@ -175,11 +196,15 @@ void main(){
     float loop=1.-smoothstep(.12,.62,length(f)),id=h2(q);
     c*=mix(1.,mix(.52,1.12,loop)*mix(.86,1.10,id),near)*mix(.92,1.06,fbm(wp.xz*3.)); n=tilt(gn,loop*.006*near,1.); rough=1.; f0=.01;
   }else if(mat==5){rough=.42;f0=mix(.04,.45,smoothstep(.25,.6,col.g));}
-  else if(mat==6){c*=mix(.78,1.12,noise(uv*vec2(160.,60.)))*(1.-.22*smoothstep(.0035,0.,abs(uv.x))); rough=.5; f0=.04; through=.45; if(!inside(wp)&&dist>9.){c*=mix(.55,1.35,noise(vec2(atan(wn.x,wn.z)*9.,wp.y*7.)))*mix(.8,1.1,noise(wp.xy*2.3+wp.z)); rough=.95; f0=.01;}}
-  else if(mat==8){c*=mix(.62,1.22,fbm(wp.xz*.8))*mix(.8,1.1,noise(wp.xz*7.)); through=.5; rough=1.; f0=.0; if(gn.y>.99&&wp.y>-.34) c*=mix(.5,1.15,smoothstep(-.36,-.18,wp.y));}
+  else if(mat==6){c*=mix(.78,1.12,noise(uv*vec2(160.,60.)))*(1.-.22*smoothstep(.0035,0.,abs(uv.x))); rough=.62; f0=.04; through=.45; if(!inside(wp)&&dist>9.){c*=mix(.55,1.35,noise(vec2(atan(wn.x,wn.z)*9.,wp.y*7.)))*mix(.8,1.1,noise(wp.xy*2.3+wp.z)); rough=.95; f0=.01;}}
+  else if(mat==8){c*=mix(.72,1.2,fbm(wp.xz*.45))*mix(.86,1.08,noise(wp.xz*5.)); if(dist<30.) c*=mix(1.,mix(.72,1.18,noise(wp.xz*vec2(46.,38.))),clamp(1.6-dist*.08,0.,1.)); c*=mix(vec3(1),vec3(1.16,1.04,.66),smoothstep(.45,.75,fbm(wp.xz*.17+9.))); through=.5; rough=1.; f0=.0;}
   else if(mat==10){rough=.22;f0=.045;}
   else if(mat==11){c*=mix(.94,1.04,noise(uv*vec2(260.,30.)));rough=.8;}
-  else {float near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.); float t=fbm((abs(gn.y)>.5?wp.xz:abs(gn.x)>.5?wp.zy:wp.xy)*38.); n=tilt(gn,t*.0016*near,1.); rough=.9;}
+  else if(mat==0&&!inside(wp)&&abs(gn.y)<.5&&abs(wp.x)<6.75&&wp.z>-4.25&&wp.z<4.45&&(abs(gn.x)>.9?abs(wp.x)>6.65:wp.z<-4.15||wp.z>4.35)){  // the house has timber siding
+    float s=fract(wp.y/.17),al=abs(gn.x)>.5?wp.z:wp.x,row=floor(wp.y/.17),b=floor((al+h2(vec2(row,1.))*3.)/3.2),id=h2(vec2(row,b)); vec2 w=vec2(wp.y*.8+id*9.,al*.4+id*31.);
+    float g=grain(w),near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.);
+    c=vec3(.235,.122,.062)*mix(.78,1.18,id)*mix(1.,mix(.74,1.1,g),.35+.65*near)*mix(.35,1.,smoothstep(0.,.07,s)); n=normalize(gn+vec3(0,-.16,0)); rough=.8; f0=.03;
+  }else {float near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.); float t=fbm((abs(gn.y)>.5?wp.xz:abs(gn.x)>.5?wp.zy:wp.xy)*38.); n=tilt(gn,t*.0016*near,1.); rough=.9;}
   vec3 x=shade(wp,n,gn,c,rough,f0,through);
   if(!inside(wp)){float k=1.-exp(-max(dist-14.,0.)*.007); x=mix(x,skyBase(normalize(vec3(wp.x-eye.x,1.5,wp.z-eye.z))),k*.7); x*=tvSize.z;}
   o=vec4(min(x,vec3(9)),1);  // brighter specks would survive edge smoothing as dots
@@ -238,7 +263,7 @@ vec3 seen(vec3 o,vec3 d){
   if(bc[hit].w>0.) return bk[hit].rgb*3.;
   vec3 p=o+d*t+n*.01; float nl=dot(n,sunDir.xyz); vec3 e=around(p,n);
   if(nl>0.) e+=sunCol.rgb*nl*sunAt(p+n*.03,0);
-  for(int i=0;i<7;i++){if((i==5)==inside(p))continue; vec3 l,c=lampAt(i,p,n,l,false); e+=c*max(dot(n,l),0.);}
+  for(int i=0;i<8;i++){if((i==5)==inside(p))continue; vec3 l,c=lampAt(i,p,n,l,false); e+=c*max(dot(n,l),0.);}
   vec3 k=bk[hit].rgb; return mix(vec3(dot(k,vec3(.3,.59,.11))),k,.42)*1.12*e;  // full colour would paint the white walls orange
 }
 void main(){
@@ -290,6 +315,45 @@ void main(){
   }
   o=vec4(1./(1.+ao*2.6),beam,z,1);
 })";
+
+// Half size: what lies in the reflection of floors, tables and other level surfaces,
+// found by following the ray across this picture. Each pixel of a 4 x 4 block bends its
+// ray a little differently; the blur after it turns that into the softness of varnish.
+inline const char* kMirrorFS = R"(
+layout(binding=0) uniform sampler2D dep; layout(binding=8) uniform sampler2D pic;
+in vec2 uv; layout(location=0) out vec4 o;
+float zAt(vec2 u){return 5.4/(90.03-(textureLod(dep,u,0.).r*2.-1.)*89.97);}
+vec3 at(vec2 u){ivec2 t=clamp(ivec2(u*misc.zw),ivec2(0),ivec2(misc.zw)-1); float z=texelFetch(dep,t,0).r*2.-1.; z=5.4/(90.03-z*89.97);
+  vec2 q=(vec2(t)+.5)/misc.zw*2.-1.;return (fwd.xyz+right.xyz*q.x+up.xyz*q.y)*z;}
+vec4 color(vec2 u,float l){vec4 c=textureLod(pic,u,l); vec2 e=min(u,1.-u); return vec4(min(mix(c.rgb*c.rgb*1.6,c.rgb,c.a),vec3(6)),smoothstep(0.,.08,e.x)*smoothstep(0.,.08,e.y));}
+void main(){
+  o=vec4(0); vec2 px=2./misc.zw; vec3 p=at(uv);
+  vec3 a=at(uv+vec2(px.x,0))-p,b=p-at(uv-vec2(px.x,0)),c=at(uv+vec2(0,px.y))-p,d=p-at(uv-vec2(0,px.y));
+  vec3 n=normalize(cross(dot(a,a)<dot(b,b)?a:b,dot(c,c)<dot(d,d)?c:d)); vec3 w=eye.xyz+p;
+  if(n.y<.96||!inside(w)) return;
+  ivec2 ip=ivec2(gl_FragCoord.xy)&3; float k=float((ip.x*5+ip.y*11+ip.x*ip.y*3)&15); float t=k*2.3999632,m=sqrt((k+.5)/16.)*.075;
+  vec3 v=normalize(p),r=normalize(vec3(v.x,-v.y,v.z)+vec3(cos(t),0,sin(t))*m+vec3(0,sin(t*1.7)*m*.5,0)); r.y=max(r.y,.01); w.y+=.004;
+  float lo=0.,hi=.04; vec4 q; vec2 u; bool hit=false;
+  for(int i=0;i<28;i++){
+    q=vp*vec4(w+r*hi,1); if(q.w<.06) return; u=q.xy/q.w*.5+.5; if(any(lessThan(u,vec2(0)))||any(greaterThan(u,vec2(1)))) return;
+    float e=q.w-zAt(u); if(e>.004*q.w&&e<.10+(hi-lo)*1.1){hit=true;break;}
+    lo=hi; hi=hi*1.16+.03;
+  }
+  if(hit){
+    for(int i=0;i<5;i++){float h=(lo+hi)*.5; q=vp*vec4(w+r*h,1); u=q.xy/q.w*.5+.5; if(q.w>zAt(u)) hi=h; else lo=h;}
+    if(abs(q.w-zAt(u))>.05+.02*q.w) return;
+    o=color(u,2.); 
+  }else{  // out through a window: the garden and the sky lie where the ray points
+    q=vp*vec4(w+r*70.,1); if(q.w<1.) return; u=q.xy/q.w*.5+.5; if(any(lessThan(u,vec2(0)))||any(greaterThan(u,vec2(1)))||zAt(u)<9.) return;
+    o=color(u,3.);
+  }
+  o.rgb*=o.a;
+})";
+inline const char* kSoftFS = R"(
+uniform sampler2D t; layout(binding=7) uniform sampler2D half_; uniform vec2 step_; in vec2 uv; layout(location=0) out vec4 o;
+void main(){float z=texture(half_,uv).b; vec4 s=vec4(0); float n=0.;
+  for(int i=-5;i<=5;i++){vec2 u=uv+step_*float(i); float w=max(1.-abs(texture(half_,u).b-z)/(z*.12+.02),0.)*(1.-abs(float(i))/7.); s+=texture(t,u)*w; n+=w;}
+  o=s/max(n,1e-4);})";
 inline const char* kBlurFS = R"(
 uniform sampler2D t; uniform vec2 step_; in vec2 uv; layout(location=0) out vec4 o;
 void main(){vec4 c=texture(t,uv);vec3 s=vec3(c.rg,1.);
@@ -300,7 +364,7 @@ void main(){vec4 c=texture(t,uv);vec3 s=vec3(c.rg,1.);
 // Glow around bright things: shrink step by step, then widen again.
 inline const char* kDownFS = R"(
 uniform sampler2D t; uniform int first; in vec2 uv; layout(location=0) out vec4 o;
-vec3 g(vec2 u){vec4 x=texture(t,u);vec3 c=x.rgb;if(first==1){c=x.a<.5?c*c*.22:min(c*sky.w,vec3(9));c*=smoothstep(.0,1.6,max(c.r,max(c.g,c.b)));}return c;}
+vec3 g(vec2 u){vec4 x=textureLod(t,u,0.);vec3 c=x.rgb;if(first==1){c=x.a<.5?c*c*.22:min(c*sky.w,vec3(9));c*=smoothstep(.0,1.6,max(c.r,max(c.g,c.b)));}return c;}
 void main(){vec2 p=1./vec2(textureSize(t,0));o=vec4((g(uv)*4.+g(uv+p)+g(uv-p)+g(uv+vec2(p.x,-p.y))+g(uv+vec2(-p.x,p.y)))/8.,1);})";
 inline const char* kUpFS = R"(
 uniform sampler2D t; uniform float k; in vec2 uv; layout(location=0) out vec4 o;
@@ -316,7 +380,7 @@ vec3 film(vec3 c){  // Khronos PBR Neutral: true colours, only highlights are co
   float d=1.-S,q=1.-d*d/(p+d-S); c*=q/p; float g=1.-1./(.15*(p-q)+1.); return mix(c,vec3(q),g);
 }
 void main(){
-  vec4 c=texture(t,uv); vec3 x=c.rgb;
+  vec4 c=textureLod(t,uv,0.); vec3 x=c.rgb;
   if(misc.y<.5){vec2 a=texture(half_,uv).rg; float lum=dot(x,vec3(.3,.6,.1))*sky.w; x*=mix(a.r,1.,clamp(lum*.35,0.,.6)); x+=sunCol.rgb*a.g*.0055;}
   x=x*sky.w*mix(vec3(.90,1.,1.24),vec3(.93,1.,1.16),sky.x)+texture(glow,uv).rgb*.085;  // white balance between lamps and daylight
   vec2 q=uv-.5; x*=1.-dot(q,q)*.38;

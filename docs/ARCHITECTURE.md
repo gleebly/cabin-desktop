@@ -69,13 +69,16 @@ cloth and grass are computed in the shader, so there are no textures to install.
 - **Bounced light** comes from a 26 x 8 x 17 grid of points. A compute shader
   follows rays from each point to the boxes of the room. It settles over some 70
   frames after a change and then costs nothing.
+- **Reflections** on floors and tables come from the frame before: a half size pass
+  follows rays across that picture and softens the result like varnish does. What is
+  off screen falls back to the bounced light, the TV and the doorway.
 - **Corners, sunbeams and glow** are separate passes at reduced size.
 - **The app picture skips all of that**: its pixels are marked, and the last pass
   shows them unchanged, so text on the TV stays exact. Fullscreen draws no room.
 
-On a Radeon RX 7800 XT a frame takes 1.0 ms of GPU time at 1080p and 4.0 ms at 4K.
-Software rendering uses a simple mode without bounced light, corner shadows and
-edge smoothing.
+On a Radeon RX 7800 XT a frame takes 2.5 ms at 1080p and 5.6 ms at 4K, all included.
+Software rendering uses a simple mode without bounced light, reflections, corner
+shadows and edge smoothing.
 
 ## The Bazaar
 

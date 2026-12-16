@@ -2,7 +2,7 @@
 
 | Part | State |
 |---|---|
-| Room, player, TV, shelf with real icons | Done: modelled room, light by time of day |
+| Room, player, TV, shelf with real icons | Done: modelled room, light by time of day, stove, garden, reflections |
 | Wayland apps on the TV | Done: Firefox, Alacritty, Konsole, KWrite |
 | X11 apps and games | Done: Firefox on X11, OpenGL, Vulkan, SDL. Steam and Proton not tried yet |
 | Walk / Focus / Fullscreen | Done |
@@ -16,7 +16,7 @@
 
 ## Next: living in it
 
-1. First real login on this machine, then on bare metal.
+1. Runs as a login session in a virtual machine; next is bare metal.
 2. Steam and a Proton game.
 3. Screen blanking when idle, brightness keys, Bluetooth.
 4. More than one monitor: today the others stay empty.
@@ -25,8 +25,7 @@
 
 ## Later: the room
 
-1. Animate cases from shelf to table, and the shopkeeper.
-2. Live terminals on the workbench monitors, which show load and system facts today.
+1. Live terminals on the workbench monitors, which show load and system facts today.
 
 ## Differences from the floor plan image
 

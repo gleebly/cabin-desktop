@@ -7,6 +7,7 @@ namespace {
 
 constexpr V3 kWall{.93f, .91f, .88f}, kTrim{.96f, .95f, .93f}, kSofa{.86f, .82f, .75f}, kSteel{.80f, .81f, .83f}, kIron{.16f, .16f, .17f};
 constexpr float kPi = 3.14159265f;
+constexpr V3 kStove{-5.96f, 0, -3.44f};
 
 struct Dice {  // small repeatable random numbers
   uint32_t s;
@@ -146,15 +147,45 @@ void outdoors(Mesh& m) {
       V3 p[4];
       for (int k = 0; k < 4; ++k) { float x = warp(xi + (k & 1)), z = warp(zi + (k >> 1)); p[k] = {x, height(x, z), z}; }
       if (std::fabs(p[0].x) < 6 && std::fabs(p[3].x) < 6 && std::fabs(p[0].z) < 3.5f && std::fabs(p[3].z) < 3.5f) continue;  // under the house
-      V3 n0 = unit(cross(p[2] - p[0], p[1] - p[0])), n1 = unit(cross(p[2] - p[1], p[3] - p[1]) * -1);
-      m.tri(p[0], p[1], p[2], n0.y < 0 ? n0 * -1 : n0, {.40f, .45f, .30f}, kGrass), m.tri(p[1], p[3], p[2], n1.y < 0 ? n1 * -1 : n1, {.40f, .45f, .30f}, kGrass);
+      V3 n[4], g{.42f, .50f, .28f};
+      for (int k = 0; k < 4; ++k) n[k] = unit({(height(p[k].x - .4f, p[k].z) - height(p[k].x + .4f, p[k].z)) / .8f, 1, (height(p[k].x, p[k].z - .4f) - height(p[k].x, p[k].z + .4f)) / .8f});
+      m.patch({p[0], p[1], p[2]}, {n[0], n[1], n[2]}, {g, g, g}, kGrass), m.patch({p[1], p[3], p[2]}, {n[1], n[3], n[2]}, {g, g, g}, kGrass);
     }
-  for (int k = 0; k < 9000; ++k) {  // grass around the deck
-    float x = d(-14, 6), z = k % 4 ? d(-17, -7.4f) : d(6.5f, 12);
-    if (z > -10 && std::fabs(x + 4.2f - std::sin((-8.3f - z) / .85f * .8f) * .5f) < .42f) continue;
-    float y = height(x, z), h = d(.09f, .24f), a = d(0, 2 * kPi), w = .012f;
-    V3 s{std::cos(a) * w, 0, std::sin(a) * w}, t{d(-.06f, .06f), h, d(-.06f, .06f)}, p{x, y, z};
-    m.tri(p - s, p + s, p + t, {0, 1, 0}, {d(.40f, .52f), d(.48f, .60f), d(.28f, .36f)}, kGrass);
+  auto onPath = [](float x, float z) { return z < -7.6f && z > -15.6f && std::fabs(x + 4.2f - std::sin((-8.3f - z) / .85f * .8f) * .5f) < .42f; };
+  for (int k = 0; k < 34000; ++k) {  // grass, thickest by the deck
+    float far = d(), x = d(-15, 7), z = k % 4 ? -7.45f - far * far * 12 : 6.5f + far * far * 7;
+    if (onPath(x, z)) continue;
+    float clump = .5f + .5f * std::sin(x * 2.3f + std::sin(z * 1.7f) * 2) * std::cos(z * 2.1f + x);
+    float y = height(x, z) - .01f, h = d(.07f, .17f) * (.7f + clump * .9f), a = d(0, 2 * kPi), w = d(.008f, .014f);
+    V3 s{std::cos(a) * w, 0, std::sin(a) * w}, t{d(-.07f, .07f), h, d(-.07f, .07f)}, p{x, y, z}, tip{d(.46f, .62f), d(.58f, .70f), d(.28f, .36f)}, root{.30f, .38f, .20f}, up = unit({t.x * 2, 1, t.z * 2});
+    m.patch({p - s, p + s, p + t}, {up, up, up}, {root, root, tip}, kGrass);
+  }
+  for (int k = 0; k < 420; ++k) {  // wild flowers, in drifts
+    static const V3 hue[] = {{.96f, .94f, .88f}, {.96f, .80f, .30f}, {.66f, .48f, .82f}, {.90f, .42f, .36f}};
+    int drift = k % 14;
+    Dice at{uint32_t(drift * 977 + 5)};
+    float far = at(), cx = at(-12, 4), cz = drift % 4 ? -8.2f - far * 5 : 7.2f + far * 3, x = cx + d(-.9f, .9f), z = cz + d(-.7f, .7f);
+    if (onPath(x, z)) continue;
+    float y = height(x, z), h = d(.14f, .30f);
+    V3 top{x + d(-.04f, .04f), y + h, z + d(-.04f, .04f)};
+    m.tube({x, y, z}, top, .003f, .002f, {.36f, .50f, .24f}, kGrass, 3);
+    for (int q = 0; q < 5; ++q) m.leaf(top, float(q) * 1.257f + h * 20, .5f, d(.022f, .032f), .011f, .5f, hue[drift % 4], kPaint);
+    m.ball(top + V3{0, .004f, 0}, {.007f, .005f, .007f}, drift % 4 == 1 ? V3{.52f, .34f, .16f} : V3{.95f, .80f, .35f}, kPaint, 6);
+  }
+  for (int k = 0; k < 22; ++k) {  // stones, half in the ground
+    float x = d(-13, 5), z = k % 4 ? d(-15, -8) : d(7, 11), s = d(.08f, .30f);
+    if (onPath(x, z)) continue;
+    m.at({x, height(x, z), z}, d(0, 3)), m.ball({}, {s, s * .55f, s * .75f}, V3{.58f, .57f, .54f} * d(.85f, 1.1f), kPaint, 12);
+  }
+  m.at({});
+  // Lights on a string over the deck, from the eaves to two posts
+  V3 ends[] = {{-6.6f, 2.95f, -4.5f}, {-6.65f, 2.45f, -7.3f}, {-1.75f, 2.45f, -7.3f}, {-1.8f, 2.95f, -4.5f}};
+  for (int s = 1; s < 3; ++s) m.tube({ends[s].x, -.1f, ends[s].z}, {ends[s].x, 2.5f, ends[s].z}, .04f, .035f, kDark, kWood, 10);
+  for (int s = 0; s < 3; ++s) {
+    int n = s == 1 ? 15 : 9;
+    auto hang = [&](float t) { return mix(ends[s], ends[s + 1], t) - V3{0, (s == 1 ? .42f : .24f) * 4 * t * (1 - t), 0}; };
+    for (int k = 0; k < n * 2; ++k) m.tube(hang(float(k) / float(n * 2)), hang(float(k + 1) / float(n * 2)), .006f, .006f, kBlack, kPaint, 4);
+    for (int k = 0; k < n; ++k) { V3 p = hang((float(k) + .5f) / float(n)); m.tube(p, p - V3{0, .05f, 0}, .012f, .012f, kBlack, kPaint, 6), m.ball(p - V3{0, .075f, 0}, {.026f, .032f, .026f}, {1, .80f, .50f}, kGlow, 10); }
   }
   for (int k = 0; k < 90; ++k) {  // pines
     float a = d(0, 2 * kPi), r = k < 26 ? d(15, 24) : d(24, 62), x = std::cos(a) * r, z = std::sin(a) * r - 2, h = d(4, 9) * (k < 26 ? .8f : 1), y = height(x, z);
@@ -247,6 +278,50 @@ void lounge(Mesh& m) {
   b(0, 0, 0, .05f, .02f, .17f, kBlack, kSatin, .008f), b(0, .011f, -.06f, .012f, .004f, .012f, {.9f, .25f, .2f}, kGlow, 0);
   for (int k = 0; k < 6; ++k) b(k % 2 ? .01f : -.01f, .011f, -.03f + float(k / 2) * .025f, .012f, .003f, .012f, {.4f, .4f, .42f}, kPaint, 0);
   m.at({});
+}
+
+void stove(Mesh& m) {  // in the corner between the shelf and the patio doors
+  auto b = [&](float x, float y, float z, float sx, float sy, float sz, V3 c, Material k = kSatin, float r = .008f) { m.box({x, y, z}, {sx, sy, sz}, c, k, r); };
+  V3 iron{.13f, .13f, .14f};
+  m.at(kStove, kPi / 4);
+  m.lathe({0, 0, .06f}, {{.60f, 0}, {.60f, .022f}, {.59f, .030f}, {0, .030f}}, {.34f, .34f, .36f}, kGloss, 48);  // slate
+  b(0, .07f, 0, .56f, .035f, .42f, iron), b(0, .355f, 0, .56f, .035f, .42f, iron);
+  for (float x : {-.265f, .265f}) for (float z : {-.195f, .195f}) b(x, .21f, z, .03f, .30f, .03f, iron);
+  Dice d{31};
+  for (int row = 0; row < 3; ++row)  // firewood below
+    for (int k = 0; k < 5 - row % 2; ++k) {
+      V3 c{-.20f + float(k) * .10f + float(row % 2) * .05f, .132f + float(row) * .082f, d(-.015f, .02f)};
+      float r = d(.040f, .048f);
+      m.tube(c - V3{0, 0, .18f}, c + V3{0, 0, .19f}, r, r, {.40f, .29f, .20f}, kFabric, 9), m.tube(c + V3{0, 0, .1905f}, c + V3{0, 0, .192f}, r * .88f, r * .86f, V3{.86f, .68f, .46f} * d(.85f, 1.05f), kWood, 9);
+    }
+  b(0, .63f, 0, .56f, .53f, .40f, iron, kSatin, .02f), b(0, .91f, 0, .62f, .035f, .47f, iron, kSatin, .012f);
+  // Door: a frame round the glass
+  for (float y : {.415f, .83f}) b(0, y, .212f, .48f, .05f, .03f, iron * 1.3f);
+  for (float x : {-.215f, .215f}) b(x, .622f, .212f, .05f, .40f, .03f, iron * 1.3f);
+  m.tri({-.2f, .43f, .204f}, {.2f, .43f, .204f}, {.2f, .81f, .204f}, {0, 0, 1}, kBlack, kFire), m.tri({-.2f, .43f, .204f}, {.2f, .81f, .204f}, {-.2f, .81f, .204f}, {0, 0, 1}, kBlack, kFire);
+  m.tube({-.16f, .462f, .212f}, {.17f, .470f, .210f}, .024f, .021f, {.16f, .10f, .07f}, kFabric, 9), m.tube({-.12f, .500f, .208f}, {.10f, .492f, .212f}, .020f, .022f, {.20f, .11f, .07f}, kFabric, 9);
+  m.tube({.265f, .54f, .235f}, {.265f, .70f, .235f}, .010f, .010f, kSteel, kSatin, 10);
+  for (float y : {.55f, .69f}) m.tube({.24f, y, .215f}, {.265f, y, .235f}, .006f, .006f, kSteel, kSatin, 6);
+  // Pipe, and a kettle keeping warm
+  m.tube({0, .92f, -.08f}, {0, kCeil, -.08f}, .075f, .075f, iron, kSatin, 28), m.lathe({0, .925f, -.08f}, {{.10f, 0}, {.10f, .02f}, {.078f, .035f}}, iron, kSatin, 28), m.lathe({0, kCeil - .03f, -.08f}, {{.078f, 0}, {.15f, .01f}, {.15f, .03f}}, iron, kSatin, 28);
+  V3 enamel{.72f, .26f, .20f};
+  m.lathe({-.17f, .93f, .10f}, {{.075f, 0}, {.088f, .02f}, {.085f, .06f}, {.055f, .10f}, {.03f, .108f}, {.012f, .112f}, {.012f, .125f}, {0, .13f}}, enamel, kGloss, 28);
+  m.tube({-.105f, .965f, .13f}, {-.055f, 1.025f, .155f}, .016f, .009f, enamel, kGloss, 10);
+  for (int k = 0; k < 8; ++k) { float a = float(k) / 8 * kPi, e = float(k + 1) / 8 * kPi; m.tube({-.17f + std::cos(a) * .075f, 1.0f + std::sin(a) * .085f, .10f}, {-.17f + std::cos(e) * .075f, 1.0f + std::sin(e) * .085f, .10f}, .006f, .006f, kDark, kWood, 6); }
+  m.at({});
+}
+
+void curtains(Mesh& m) {  // linen, drawn back at the patio doors
+  float y = 2.345f, z = kZ0 + .10f;
+  m.tube({-5.52f, y, z}, {-2.90f, y, z}, .011f, .011f, kIron, kSatin, 10);
+  for (float x : {-5.53f, -2.89f}) m.ball({x, y, z}, {.022f, .022f, .022f}, kIron, kSatin, 12);
+  for (float x : {-5.46f, -2.96f}) m.tube({x, y, kZ0}, {x, y, z}, .007f, .007f, kIron, kSatin, 6);
+  for (float from : {-5.50f, -3.20f})
+    for (int k = 0; k < 8; ++k) {
+      float x = from + .02f + float(k) * .037f, in = k % 2 ? .016f : -.014f, sway = .010f * std::sin(float(k) * 2.1f);
+      m.tube({x, y - .012f, z + in}, {x + sway, .03f, z + in * 1.5f}, .023f, .029f, {.90f, .86f, .78f}, kFabric, 12);
+      if (k % 2) m.tube({x, y - .02f, z}, {x, y + .014f, z}, .016f, .016f, kIron, kSatin, 10);
+    }
 }
 
 void shelving(Mesh& m) {
@@ -426,6 +501,7 @@ const std::vector<Solid>& solids() {
       {-.95f, -.55f, .95f, .35f},                                           // coffee table
       {-1.95f, .95f, 1.95f, 1.75f}, {-1.95f, -.3f, -1.25f, 1.75f},          // sofa
       {.65f, kZ1 - .48f, 2.45f, kZ1},                                       // record cabinet
+      {kX0, kZ0, -5.42f, -2.95f},                                           // stove
       {kX0, kZ0 - .1f, -5.3f, kZ0 + .1f}, {-3.1f, kZ0 - .1f, kX1, kZ0 + .1f},  // back wall, patio gap
       {kX0, kZ1 - .1f, -4.7f, kZ1 + .1f}, {-3.1f, kZ1 - .1f, kX1, kZ1 + .1f},  // front wall, door gap
   };
@@ -447,12 +523,13 @@ const Lamp* lamps() {
       {{2.12f, .88f, kZ1 - .25f}, {0, -1, -.35f}, warm * .9f, 1.25f},   // lamp on the cabinet
       {{-4.2f, 2.55f, -4.45f}, {0, -1, -.35f}, warm * 3.0f, 1.15f, true},  // patio
       {{-3.7f, 2.78f, 3.25f}, {-.05f, -1, .18f}, warm * 2.2f, 1.02f},   // by the front door
+      {kStove + V3{.21f, .62f, .21f}, {.7f, -.12f, .7f}, V3{1, .40f, .11f} * 1.9f, 1.35f},  // the fire
   };
   return l;
 }
 
 void buildRoom(Mesh& m) {
-  shell(m), outdoors(m), tvWall(m), lounge(m), shelving(m), bazaar(m), workbench(m), frontWall(m);
+  shell(m), outdoors(m), tvWall(m), lounge(m), stove(m), curtains(m), shelving(m), bazaar(m), workbench(m), frontWall(m);
   for (int k : {0, 1, 3, 6}) {  // downlights
     V3 p = lamps()[k].pos;
     if (k == 1) {  // a track spot, turned to the shelf

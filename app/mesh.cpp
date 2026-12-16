@@ -86,6 +86,10 @@ void Mesh::tri(V3 a, V3 b, V3 c, V3 n, V3 color, Material m) {
   for (V3 p : {a, b, c}) i.push_back(add(p, n, l, m, p.x, p.y));
 }
 
+void Mesh::patch(const V3 (&p)[3], const V3 (&n)[3], const V3 (&c)[3], Material m) {
+  for (int k = 0; k < 3; ++k) i.push_back(add(p[k], n[k], toLinear(c[k]), m, p[k].x, p[k].y));
+}
+
 void Mesh::tube(V3 a, V3 b, float ra, float rb, V3 color, Material m, int sides) {
   V3 l = toLinear(color), d = unit(b - a), s = unit(cross(d, std::fabs(d.y) > .9f ? V3{1, 0, 0} : V3{0, 1, 0})), t = cross(s, d);
   float len = std::sqrt(dot(b - a, b - a));

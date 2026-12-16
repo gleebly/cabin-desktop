@@ -101,13 +101,13 @@ bool Scene::init(const Mesh& room, std::string* err) {
       !(sky_ = program({{GL_VERTEX_SHADER, common + kSkyVS}, {GL_FRAGMENT_SHADER, common + kSkyFS}}, err)) ||
       !(pic_ = program({{GL_VERTEX_SHADER, common + kPicVS}, {GL_FRAGMENT_SHADER, common + light + shade + kPicFS}}, err)) ||
       !(bounce_ = program({{GL_COMPUTE_SHADER, common + light + kBounceCS}}, err)) ||
-      !(ao_ = full(kAoFS)) || !(blur_ = full(kBlurFS)) || !(down_ = full(kDownFS)) || !(up_ = full(kUpFS)) || !(post_ = full(kPostFS)))
+      !(ao_ = full(kAoFS)) || !(mirror_ = full(kMirrorFS)) || !(soft_ = full(kSoftFS)) || !(blur_ = full(kBlurFS)) || !(down_ = full(kDownFS)) || !(up_ = full(kUpFS)) || !(post_ = full(kPostFS)))
     return false;
   const char* names[] = {"pc", "pr", "pu", "look", "gain"};
   for (int i = 0; i < 5; ++i) uPic_[i] = glGetUniformLocation(pic_, names[i]);
   uDepthVp_ = glGetUniformLocation(depth_, "m");
   uBounce_[0] = glGetUniformLocation(bounce_, "count"), uBounce_[1] = glGetUniformLocation(bounce_, "round_"), uBounce_[2] = glGetUniformLocation(bounce_, "keep");
-  uBlurStep_ = glGetUniformLocation(blur_, "step_");
+  uSoftStep_ = glGetUniformLocation(soft_, "step_"), uBlurStep_ = glGetUniformLocation(blur_, "step_");
   uDown_[0] = glGetUniformLocation(down_, "first"), uUp_ = glGetUniformLocation(up_, "k");
   glGenVertexArrays(1, &empty_);
   upload(room_, room, GL_STATIC_DRAW);
@@ -160,11 +160,15 @@ void Scene::resize(int w, int h) {
   int want = simple ? 0 : w * h > 5'000'000 ? 2 : 4;
   if (w == w_ && h == h_) return;
   w_ = w, h_ = h, samples_ = want;
-  glDeleteFramebuffers(1, &msFbo_), glDeleteFramebuffers(1, &fbo_), glDeleteFramebuffers(2, halfFbo_), glDeleteFramebuffers(kGlowLevels, glowFbo_);
+  glDeleteFramebuffers(1, &msFbo_), glDeleteFramebuffers(1, &fbo_), glDeleteFramebuffers(2, halfFbo_), glDeleteFramebuffers(2, mirFbo_), glDeleteFramebuffers(kGlowLevels, glowFbo_);
   glDeleteRenderbuffers(1, &msColor_), glDeleteRenderbuffers(1, &msDepth_);
-  glDeleteTextures(1, &color_), glDeleteTextures(1, &depthTex_), glDeleteTextures(2, half_), glDeleteTextures(kGlowLevels, glow_);
+  glDeleteTextures(1, &color_), glDeleteTextures(1, &depthTex_), glDeleteTextures(2, half_), glDeleteTextures(2, mirTex_), glDeleteTextures(kGlowLevels, glow_);
   msFbo_ = msColor_ = msDepth_ = 0;
-  color_ = texture2D(GL_RGBA16F, w, h, GL_LINEAR);
+  levels_ = simple ? 1 : 7;
+  glGenTextures(1, &color_), glBindTexture(GL_TEXTURE_2D, color_), glTexStorage2D(GL_TEXTURE_2D, levels_, GL_RGBA16F, w, h);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels_ > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  for (GLenum p : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, p, GL_CLAMP_TO_EDGE);
+  std::fill(f_.was, f_.was + 16, 0.f);
   depthTex_ = texture2D(GL_DEPTH_COMPONENT24, w, h, GL_NEAREST);
   fbo_ = framebuffer(color_);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTex_, 0);
@@ -176,7 +180,7 @@ void Scene::resize(int w, int h) {
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, msDepth_);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "cabin: the GPU cannot smooth edges at %dx%d\n", w, h), samples_ = 0;
   }
-  for (int i = 0; i < 2; ++i) half_[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), halfFbo_[i] = framebuffer(half_[i]);
+  for (int i = 0; i < 2; ++i) half_[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), halfFbo_[i] = framebuffer(half_[i]), mirTex_[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), mirFbo_[i] = framebuffer(mirTex_[i]);
   for (int i = 0; i < kGlowLevels; ++i) glow_[i] = texture2D(GL_R11F_G11F_B10F, std::max(1, w >> (i + 1)), std::max(1, h >> (i + 1)), GL_LINEAR), glowFbo_[i] = framebuffer(glow_[i]);
 }
 
@@ -202,7 +206,8 @@ void Scene::light(float hour) {
     perspective(k, k, .04f, 12, m);
     mul(m, view, f_.lampM[i]);
     set(f_.lampPos[i], l.pos), set(f_.lampDir[i], d, std::cos(l.spread));
-    set(f_.lampCol[i], l.color * (l.outside ? 1 - day : mix(1, .22f, day)));
+    set(f_.lampCol[i], l.color * (l.outside ? 1 - day : mix(1, i == kFireLamp ? .5f : .22f, day)));
+    if (i == kFireLamp) fire_ = {f_.lampCol[i][0], f_.lampCol[i][1], f_.lampCol[i][2]};
   }
 }
 
@@ -264,6 +269,8 @@ void Scene::begin(const View& v) {
   float want = out ? mix(2.6f, .42f, f_.sky[0]) : mix(2.2f, 2.75f, f_.sky[0]), dim = out ? 1 : mix(1.25f, .36f, smooth(0, 1, f_.sky[0] + f_.sky[1] * .7f));
   float step = jump || !f_.sky[3] ? 1 : .05f;
   f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
+  float t = v.seconds, flicker = .86f + .07f * std::sin(t * 9.1f + std::sin(t * 3.7f) * 2) + .05f * std::sin(t * 17.3f + 1) + .06f * std::sin(t * 5.3f + std::sin(t * 1.9f) * 3);
+  set(f_.lampCol[kFireLamp], fire_ * flicker);
   glBindBufferBase(GL_UNIFORM_BUFFER, 0, frameUbo_);
   glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof f_, &f_);
 
@@ -272,6 +279,7 @@ void Scene::begin(const View& v) {
   glActiveTexture(GL_TEXTURE1), glBindTexture(GL_TEXTURE_2D, v.tv);
   glActiveTexture(GL_TEXTURE2), glBindTexture(GL_TEXTURE_2D, sunTex_);
   glActiveTexture(GL_TEXTURE3), glBindTexture(GL_TEXTURE_2D_ARRAY, lampTex_);
+  glActiveTexture(GL_TEXTURE8), glBindTexture(GL_TEXTURE_2D, mirTex_[0]);
   if (!simple) {
     if (jump) giRound_ = 0, bounce(16);
     else if (dirty_) giRound_ = std::min(giRound_, 24);
@@ -322,6 +330,12 @@ void Scene::end() {
     glUseProgram(blur_);
     glUniform2f(uBlurStep_, 1.f / float(hw), 0), bind(GL_TEXTURE0, half_[0]), pass(0, halfFbo_[1], hw, hh);
     glUniform2f(uBlurStep_, 0, 1.f / float(hh)), bind(GL_TEXTURE0, half_[1]), pass(0, halfFbo_[0], hw, hh);
+    // Reflections, for the next frame to use
+    bind(GL_TEXTURE8, color_), glGenerateMipmap(GL_TEXTURE_2D), bind(GL_TEXTURE0, depthTex_), pass(mirror_, mirFbo_[0], hw, hh);
+    glUseProgram(soft_), bind(GL_TEXTURE7, half_[0]);
+    glUniform2f(uSoftStep_, 1.f / float(hw), 0), bind(GL_TEXTURE0, mirTex_[0]), pass(0, mirFbo_[1], hw, hh);
+    glUniform2f(uSoftStep_, 0, 1.f / float(hh)), bind(GL_TEXTURE0, mirTex_[1]), pass(0, mirFbo_[0], hw, hh);
+    std::copy(f_.vp, f_.vp + 16, f_.was);
   }
   auto gw = [&](int i) { return std::max(1, w_ >> (i + 1)); };
   auto gh = [&](int i) { return std::max(1, h_ >> (i + 1)); };
