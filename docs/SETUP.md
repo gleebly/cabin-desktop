@@ -64,6 +64,12 @@ Read by Cabin:
 
 The keyboard layout is taken from KWin, or from the desktop outside.
 
+## Monitors
+
+The room opens on your primary monitor; the others stay black for now. Choose the primary
+one in Plasma, under System Settings > Display & Monitor, and log in to Cabin again. If
+none is set, Cabin takes the middle one.
+
 ## Programs that start with the session
 
 Entries in `~/.config/autostart` and `/etc/xdg/autostart` start with Cabin, through

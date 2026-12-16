@@ -25,6 +25,7 @@
 #include "hostkeys.h"
 #include "icons.h"
 #include "modes.h"
+#include "monitors.h"
 #include "notify.h"
 #include "render.h"
 #include "room.h"
@@ -213,6 +214,22 @@ class Cabin {
     quit = true;
   }
 
+  // The monitor for the room: the primary one, or the middle one if nobody says which that is.
+  static SDL_DisplayID homeDisplay() {
+    int n = 0, x = 0, y = 0;
+    SDL_DisplayID* ids = SDL_GetDisplays(&n);
+    std::vector<std::pair<SDL_Rect, SDL_DisplayID>> all;
+    for (int i = 0; i < n; ++i)
+      if (SDL_Rect b; SDL_GetDisplayBounds(ids[i], &b)) all.push_back({b, ids[i]});
+    SDL_free(ids);
+    if (all.empty()) return SDL_GetPrimaryDisplay();
+    if (primaryMonitor(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetGlobalProperties(), SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER, nullptr)), &x, &y))
+      for (auto& [b, id] : all)
+        if (b.x == x && b.y == y) return id;
+    std::sort(all.begin(), all.end(), [](auto& a, auto& b) { return a.first.x < b.first.x; });
+    return all[(all.size() - 1) / 2].second;
+  }
+
   bool init() {
     SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");  // DMA-BUF import needs EGL, not GLX
     SDL_SetHint(SDL_HINT_APP_ID, "cabin-desktop");
@@ -220,7 +237,18 @@ class Cabin {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
-    win = SDL_CreateWindow("Cabin", opt.w, opt.h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (opt.fullscreen ? SDL_WINDOW_FULLSCREEN : 0));
+    SDL_PropertiesID p = SDL_CreateProperties();
+    SDL_SetStringProperty(p, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Cabin");
+    SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, opt.w);
+    SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, opt.h);
+    for (auto* on : {SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN})
+      SDL_SetBooleanProperty(p, on, true);
+    if (opt.fullscreen) {
+      SDL_SetBooleanProperty(p, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+      for (auto* at : {SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_PROP_WINDOW_CREATE_Y_NUMBER}) SDL_SetNumberProperty(p, at, SDL_WINDOWPOS_CENTERED_DISPLAY(homeDisplay()));
+    }
+    win = SDL_CreateWindowWithProperties(p);
+    SDL_DestroyProperties(p);
     gl = win ? SDL_GL_CreateContext(win) : nullptr;
     if (!gl) { fail(SDL_GetError()); return false; }
     SDL_GL_SetSwapInterval(1);
@@ -1467,9 +1495,11 @@ class Cabin {
     for (auto& s : table.slots) used += bool(s), wins += s && s->window;
     WindowInfo i;
     wl.info(shown(), &i);
+    SDL_Rect at{};
+    SDL_GetDisplayBounds(SDL_GetDisplayForWindow(win), &at);
     std::ostringstream o;
     o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " waiting=" << table.waiting.size()
-      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " title=" << i.title;
+      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " bazaar=" << bazaar.state() << " seated=" << seated << " at=" << at.x << "," << at.y << " title=" << i.title;
     return o.str();
   }
   void runScript() {

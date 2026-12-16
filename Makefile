@@ -7,8 +7,9 @@ B = build
 PROTO = xdg-shell linux-dmabuf-v1 viewporter xdg-decoration-unstable-v1 \
         xwayland-shell-v1 pointer-constraints-unstable-v1 relative-pointer-unstable-v1 \
         primary-selection-unstable-v1 idle-inhibit-unstable-v1
+HOSTPROTO = kde-output-order-v1  # spoken to KWin only
 PH = $(PROTO:%=$(B)/%-server.h)
-PO = $(PROTO:%=$(B)/%.o)
+PO = $(PROTO:%=$(B)/%.o) $(HOSTPROTO:%=$(B)/%.o)
 CORE = $(B)/compositor.o $(B)/xwm.o $(PO)
 FLAGS = -std=c++20 $(WARN) -Icore -Iapp -I$(B) $(shell pkg-config --cflags $(PKGS) $(APP_PKGS))
 LIBS = $(shell pkg-config --libs $(PKGS) $(APP_PKGS)) -lm
@@ -21,6 +22,7 @@ $(B)/%-server.h: protocols/%.xml | $(B)
 $(B)/%-client.h: protocols/%.xml | $(B)
 	wayland-scanner client-header $< $@
 $(B)/hostkeys.o: $(B)/relative-pointer-unstable-v1-client.h
+$(B)/monitors.o: $(B)/kde-output-order-v1-client.h
 $(B)/%.c: protocols/%.xml | $(B)
 	wayland-scanner private-code $< $@
 $(PO): $(B)/%.o: $(B)/%.c
@@ -29,7 +31,7 @@ $(B)/compositor.o $(B)/xwm.o: $(B)/%.o: core/%.cpp $(PH)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
 $(B)/%.o: app/%.cpp | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) -MMD -c $< -o $@
-$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/desktop.o $(B)/hostkeys.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/bazaar.o $(CORE)
+$(B)/cabin: $(B)/main.o $(B)/render.o $(B)/scene.o $(B)/mesh.o $(B)/room.o $(B)/desktop.o $(B)/hostkeys.o $(B)/monitors.o $(B)/icons.o $(B)/notify.o $(B)/tray.o $(B)/bazaar.o $(CORE)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LIBS)
 $(B)/test_logic: tests/test_logic.cpp app/desktop.cpp app/*.h | $(B)
 	$(CXX) $(CXXFLAGS) $(FLAGS) tests/test_logic.cpp app/desktop.cpp -o $@
@@ -49,6 +51,7 @@ e2e: $(B)/cabin $(B)/testclient $(B)/fakeservices $(B)/fakemouse
 	scripts/e2e-x11.sh
 	scripts/e2e-session.sh
 	scripts/e2e-mouse.sh
+	scripts/e2e-monitors.sh
 	scripts/e2e-desktop.sh
 clean:
 	rm -rf $(B)

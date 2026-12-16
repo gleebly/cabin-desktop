@@ -19,7 +19,7 @@
 1. Runs as a login session in a virtual machine; next is bare metal.
 2. Steam and a Proton game.
 3. Screen blanking when idle, brightness keys, Bluetooth.
-4. More than one monitor: today the others stay empty.
+4. More than one monitor: the room opens on the primary one, the others stay empty.
 5. Screen sharing, input methods, HiDPI scaling.
 6. Tray icons for old X11 programs that predate StatusNotifierItem.
 

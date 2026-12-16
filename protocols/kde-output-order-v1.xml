@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="kde_output_order_v1">
+  <description summary="KWin's order of monitors">
+    Written for Cabin to match the interface KWin offers.
+  </description>
+  <interface name="kde_output_order_v1" version="1">
+    <description summary="names of the monitors, the primary one first"/>
+    <event name="output">
+      <arg name="output_name" type="string" summary="as in wl_output.name"/>
+    </event>
+    <event name="done"/>
+    <request name="destroy" type="destructor"/>
+  </interface>
+</protocol>
