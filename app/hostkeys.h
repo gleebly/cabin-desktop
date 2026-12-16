@@ -24,6 +24,7 @@ class HostKeys {
   void init(wl_display* host);  // SDL's connection; null if the host is not Wayland
   void poll();
   std::string keymap;   // XKB text, empty if unknown
+  bool changed = false;  // it is a new one; whoever passes it on sets this back
   uint32_t layout = 0;  // active layout index
 
   // Lock the pointer only while a mouse is sending movement. Locked, a tablet looks

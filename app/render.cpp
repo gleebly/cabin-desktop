@@ -13,6 +13,8 @@
 #include <memory>
 #include <vector>
 
+#include "words.h"
+
 namespace cabin {
 namespace {
 
@@ -53,6 +55,7 @@ GLuint link(const char* vs, const char* fs, std::string* err) {
 static std::vector<uint32_t> readJxl(const std::string& path, int* w, int* h) {
   std::ifstream f(path, std::ios::binary);
   std::vector<uint8_t> in((std::istreambuf_iterator<char>(f)), {}), out;
+  if (in.empty()) return {};
   std::unique_ptr<JxlDecoder, decltype(&JxlDecoderDestroy)> d(JxlDecoderCreate(nullptr), JxlDecoderDestroy);
   JxlDecoderSubscribeEvents(d.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FULL_IMAGE);
   JxlDecoderSetInput(d.get(), in.data(), in.size()), JxlDecoderCloseInput(d.get());
@@ -158,7 +161,30 @@ bool Aabb::hit(V3 o, V3 d, float* t) const {
   return t0 <= t1;
 }
 
+Tex* TexCache::find(const std::string& key) {
+  auto it = all_.find(key);
+  if (it == all_.end()) return nullptr;
+  it->second.used = ++clock_;
+  return &it->second.tex;
+}
+Tex& TexCache::add(const std::string& key) {
+  if (all_.size() >= most_) {
+    std::vector<uint64_t> used;
+    for (auto& [k, e] : all_) used.push_back(e.used);
+    auto mid = used.begin() + long(used.size() / 2);
+    std::nth_element(used.begin(), mid, used.end());
+    std::erase_if(all_, [&](auto& x) { return x.second.used < *mid && (glDeleteTextures(1, &x.second.tex.id), true); });
+  }
+  auto& e = all_[key];
+  e.used = ++clock_;
+  return e.tex;
+}
+void TexCache::drop(const std::string& key) {
+  if (auto it = all_.find(key); it != all_.end()) glDeleteTextures(1, &it->second.tex.id), all_.erase(it);
+}
+
 bool Renderer::init(std::string* err) {
+  sharp_ = epoxy_has_gl_extension("GL_EXT_texture_filter_anisotropic");
   if (!(prog_ = link(kQuadVS, kQuadFS, err))) return false;
   uRect_ = glGetUniformLocation(prog_, "rect"), uMul_ = glGetUniformLocation(prog_, "mul"), uTurn_ = glGetUniformLocation(prog_, "turn");
   glGenVertexArrays(1, &vao_);
@@ -194,6 +220,7 @@ void Renderer::blitFit(GLuint tex, int tw, int th, int w, int h) {
 }
 
 void Renderer::paint(Tex& t, int w, int h, const std::function<void(cairo_t*)>& f) {
+  w = std::max(w, 1), h = std::max(h, 1);
   cairo_surface_t* s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
   cairo_t* c = cairo_create(s);
   f(c);
@@ -206,7 +233,7 @@ void Renderer::paint(Tex& t, int w, int h, const std::function<void(cairo_t*)>& 
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
   glGenerateMipmap(GL_TEXTURE_2D);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-  glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8);  // ignored where unsupported
+  if (sharp_) glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   cairo_surface_destroy(s);
@@ -216,23 +243,10 @@ void Renderer::paint(Tex& t, int w, int h, const std::function<void(cairo_t*)>& 
 
 Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
   std::string key = std::to_string(px) + (pill ? "p" : "t") + s;
-  if (auto it = cache_.find(key); it != cache_.end()) return it->second;
-  if (cache_.size() > 1500) {  // window titles can churn without bound
-    for (auto& [k, t] : cache_) glDeleteTextures(1, &t.id);
-    cache_.clear();
-  }
-  // Pieces of plain text and [keys].
-  struct Piece { std::string s; bool key; int w = 0; };
+  if (Tex* t = texts_.find(key)) return *t;
   std::vector<Piece> pieces;
-  for (size_t i = 0; pill && i < s.size();) {
-    size_t a = s.find('[', i), b = a == std::string::npos ? a : s.find(']', a);
-    if (b == std::string::npos || b - a > 16) break;
-    if (a > i) pieces.push_back({s.substr(i, a - i), false});
-    pieces.push_back({s.substr(a + 1, b - a - 1), true});
-    i = b + 1;
-    if (s.find('[', i) == std::string::npos) { if (i < s.size()) pieces.push_back({s.substr(i), false}); break; }
-  }
-  if (pieces.empty()) pieces.push_back({s, false});
+  if (pill) pieces = keyPieces(s);
+  else pieces.push_back({s, false});
   int w = 0, h = 1, pad = pill ? px * 4 / 5 : 2, kp = px * 2 / 5;
   cairo_surface_t* probe = cairo_image_surface_create(CAIRO_FORMAT_A8, 1, 1);
   cairo_t* pc = cairo_create(probe);
@@ -246,7 +260,7 @@ Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
   cairo_destroy(pc);
   cairo_surface_destroy(probe);
   w = std::clamp(w, 1, 2048);
-  Tex t;
+  Tex& t = texts_.add(key);
   paint(t, w + pad * 2, h + pad, [&](cairo_t* c) {
     if (pill) glassPanel(c, w + pad * 2, h + pad, (h + pad) / 2.0);
     double x = pad;
@@ -265,7 +279,7 @@ Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
       x += p.w + (p.key ? kp : 0);
     }
   });
-  return cache_[key] = t;
+  return t;
 }
 
 int Renderer::cardRow(float y, float s) const { return y < 71 * s ? -1 : int((y - 71 * s) / (46 * s)); }
@@ -314,9 +328,9 @@ Renderer::Tex Renderer::card(const Card& k, float s) {
 }
 
 Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::string& tag, const std::string& icon) {
-  std::string key = "c" + tag + "\n" + title;
-  if (auto it = cache_.find(key); it != cache_.end()) return it->second;
-  Tex t;
+  std::string key = tag + '\n' + title + '\n' + icon;
+  if (Tex* t = covers_.find(key)) return *t;
+  Tex& t = covers_.add(key);
   constexpr double W = 228, H = 320;
   paint(t, int(W), int(H), [&](cairo_t* c) {
     cairo_pattern_t* g = cairo_pattern_create_linear(0, 0, W * .6, H);
@@ -358,7 +372,7 @@ Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::s
       g_object_unref(l);
     }
   });
-  return cache_[key] = t;
+  return t;
 }
 
 void Renderer::icon(Tex& t, int px, const std::string& path) {

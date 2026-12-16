@@ -3,6 +3,7 @@
 # (no Plasma involved), and Cabin is the only program it shows.
 # The log is ~/.local/state/cabin/session.log.
 set -u
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 lib=${CABIN_LIB:-$(dirname "$(readlink -f "$0")")/../lib/cabin}
 
 if [ "${1:-}" = --window ]; then  # a look around inside another desktop, with a D-Bus session of its own

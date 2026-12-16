@@ -80,6 +80,7 @@ struct Xwm::Impl {
   int failures = 0;  // in a row
 
   // Running server
+  pid_t pid = 0;
   wl_client* client = nullptr;
   struct ClientGone { wl_listener l{}; Impl* self = nullptr; } gone;
   int wmFd = -1, readyFd = -1;
@@ -128,9 +129,9 @@ struct Xwm::Impl {
         fd = open(lock.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0444);
         if (fd < 0) continue;
       }
-      char pid[16];
-      int len = std::snprintf(pid, sizeof pid, "%10d\n", getpid());
-      bool ok = write(fd, pid, size_t(len)) == len;
+      char pidBuf[16];
+      int len = std::snprintf(pidBuf, sizeof pidBuf, "%10d\n", getpid());
+      bool ok = write(fd, pidBuf, size_t(len)) == len;
       ::close(fd);
       sockaddr_un a{};
       a.sun_family = AF_UNIX;
@@ -224,7 +225,6 @@ struct Xwm::Impl {
     sigaddset(&def, SIGUSR1);
     posix_spawnattr_setsigdefault(&at, &def);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSID);
-    pid_t pid;
     int e = posix_spawnp(&pid, "Xwayland", &fa, &at, av.data(), en.data());
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
@@ -232,6 +232,7 @@ struct Xwm::Impl {
     if (e) {
       if (!failures) std::fprintf(stderr, "cabin: cannot start Xwayland: %s\n", strerror(e));
       for (int fd : {wls[0], wms[0], rdy[0]}) ::close(fd);
+      pid = 0;
       retry();
       return;
     }
@@ -261,6 +262,8 @@ struct Xwm::Impl {
   }
 
   void teardown() {
+    if (pid > 0) kill(pid, SIGTERM);  // without its connections it may sleep on for good instead of ending
+    pid = 0;
     for (auto& w : wants) ::close(w.fd);
     wants.clear();
     for (auto& w : writers) wl_event_source_remove(w.src), ::close(w.fd);

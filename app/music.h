@@ -66,6 +66,7 @@ class Music {
   void nextIs(const std::string& id, const std::string& stream);  // address, tab, from when on
   void start();
   void send(const std::string& json);
+  void flush();
   void listen();
   void heard(const std::string& line);
   void ended(bool failed);
@@ -97,7 +98,7 @@ class Music {
 
   pid_t mpv_ = 0;
   int fd_ = -1;
-  std::string in_;
+  std::string in_, out_;
   std::string nextId_, nextUrl_;  // the song after this one, found in time so that it starts at once
   double nextFrom_ = 0, startAt_ = 0;  // when YouTube will hand it out, in seconds since 1970; when we may start, on our clock
   std::string play_;                   // what to send then
@@ -118,8 +119,7 @@ class Music {
   float angle_ = 0, speed_ = 0, arm_ = 0;
   double s_ = 1, ox_ = 0, oy_ = 0, mx_ = -1, my_ = -1;
   std::vector<Spot> spots_;
-  struct Pic { Renderer::Tex tex; bool real = false; };
-  std::unordered_map<std::string, Pic> pics_;
+  TexCache pics_{150};
   Renderer::Tex card_, shade_, disc_;
   std::string discOf_;
   struct Place { Song song; double x, y, size; };

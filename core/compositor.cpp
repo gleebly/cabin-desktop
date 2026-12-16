@@ -795,7 +795,7 @@ struct Compositor::Impl {
 
   // Places a popup per its positioner, flipping then sliding to stay on the TV.
   void placePopup(XdgSurface* x) {
-    const Positioner& p = x->pos;
+    const Positioner& pos = x->pos;
     int px = 0, py = 0;
     if (x->parent) origin(x->parent, px, py);
     auto left = [](uint32_t e) { return e == 3 || e == 5 || e == 6; };   // left, top_left, bottom_left
@@ -817,10 +817,10 @@ struct Compositor::Impl {
       if (!fits(v) && slide) v = std::max(0, std::min(org + v, limit - len)) - org;
       return v;
     };
-    int ax = left(p.anchorEdge) ? -1 : right(p.anchorEdge) ? 1 : 0, gx = left(p.gravity) ? -1 : right(p.gravity) ? 1 : 0;
-    int ay = top(p.anchorEdge) ? -1 : bottom(p.anchorEdge) ? 1 : 0, gy = top(p.gravity) ? -1 : bottom(p.gravity) ? 1 : 0;
-    x->popupRect = {axis(p.anchor.x, p.anchor.w, ax, gx, p.ox, p.w, px, W, p.adjust & 4, p.adjust & 1),
-                    axis(p.anchor.y, p.anchor.h, ay, gy, p.oy, p.h, py, H, p.adjust & 8, p.adjust & 2), p.w, p.h};
+    int ax = left(pos.anchorEdge) ? -1 : right(pos.anchorEdge) ? 1 : 0, gx = left(pos.gravity) ? -1 : right(pos.gravity) ? 1 : 0;
+    int ay = top(pos.anchorEdge) ? -1 : bottom(pos.anchorEdge) ? 1 : 0, gy = top(pos.gravity) ? -1 : bottom(pos.gravity) ? 1 : 0;
+    x->popupRect = {axis(pos.anchor.x, pos.anchor.w, ax, gx, pos.ox, pos.w, px, W, pos.adjust & 4, pos.adjust & 1),
+                    axis(pos.anchor.y, pos.anchor.h, ay, gy, pos.oy, pos.h, py, H, pos.adjust & 8, pos.adjust & 2), pos.w, pos.h};
   }
 
   // ---- input --------------------------------------------------------------
@@ -1677,17 +1677,17 @@ const struct zwp_idle_inhibit_manager_v1_interface I::inhibitManagerImpl = {
 // ---- linux-dmabuf -------------------------------------------------------------------
 const struct wl_buffer_interface I::bufferImpl = {.destroy = destroyReq};
 
-std::shared_ptr<DmaBuf> I::import(DmaParams& p, int w, int h, uint32_t format, uint32_t flags) {
+std::shared_ptr<DmaBuf> I::import(DmaParams& dm, int w, int h, uint32_t format, uint32_t flags) {
   static const EGLint attr[4][5] = {
       {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT},
       {EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT},
       {EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT},
       {EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT},
   };
-  if (p.planes[0].fd < 0 || w <= 0 || h <= 0) return nullptr;
+  if (dm.planes[0].fd < 0 || w <= 0 || h <= 0) return nullptr;
   std::vector<EGLint> a{EGL_WIDTH, w, EGL_HEIGHT, h, EGL_LINUX_DRM_FOURCC_EXT, EGLint(format)};
-  for (int i = 0; i < 4 && p.planes[i].fd >= 0; ++i) {
-    auto& pl = p.planes[i];
+  for (int i = 0; i < 4 && dm.planes[i].fd >= 0; ++i) {
+    auto& pl = dm.planes[i];
     a.insert(a.end(), {attr[i][0], pl.fd, attr[i][1], EGLint(pl.offset), attr[i][2], EGLint(pl.stride)});
     if (pl.mod != kModInvalid)
       a.insert(a.end(), {attr[i][3], EGLint(pl.mod & 0xffffffff), attr[i][4], EGLint(pl.mod >> 32)});
@@ -1954,25 +1954,25 @@ bool I::initKeymap(std::string* err) {
 }
 // Also when the host's changes while we run. On failure all stays as it was.
 bool I::loadKeymap(std::string* err) {
-  xkb_keymap* keymap = nullptr;
-  if (xkbCtx && !keymapText.empty()) keymap = xkb_keymap_new_from_string(xkbCtx, keymapText.c_str(), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-  if (xkbCtx && !keymap) keymap = xkb_keymap_new_from_names(xkbCtx, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);  // honours XKB_DEFAULT_*
-  if (!keymap) { *err = "cannot build the keymap (check XKB_DEFAULT_LAYOUT)"; return false; }
-  xkb_state* st = xkb_state_new(keymap);
-  char* str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+  xkb_keymap* km = nullptr;
+  if (xkbCtx && !keymapText.empty()) km = xkb_keymap_new_from_string(xkbCtx, keymapText.c_str(), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  if (xkbCtx && !km) km = xkb_keymap_new_from_names(xkbCtx, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);  // honours XKB_DEFAULT_*
+  if (!km) { *err = "cannot build the keymap (check XKB_DEFAULT_LAYOUT)"; return false; }
+  xkb_state* st = xkb_state_new(km);
+  char* str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
   size_t size = str ? strlen(str) + 1 : 0;
   int fd = str && st ? memfd("cabin-keymap", str, size) : -1;
   free(str);
   if (fd < 0) {
     if (st) xkb_state_unref(st);
-    xkb_keymap_unref(keymap);
+    xkb_keymap_unref(km);
     *err = "cannot share the keymap";
     return false;
   }
   if (xkb) xkb_state_unref(xkb);
-  if (this->keymap) xkb_keymap_unref(this->keymap);
+  if (keymap) xkb_keymap_unref(keymap);
   if (keymapFd >= 0) ::close(keymapFd);
-  xkb = st, this->keymap = keymap, keymapFd = fd, keymapSize = size;
+  xkb = st, keymap = km, keymapFd = fd, keymapSize = size;
   return true;
 }
 

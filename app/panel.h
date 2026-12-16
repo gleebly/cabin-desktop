@@ -13,6 +13,7 @@ namespace cabin {
 
 std::vector<std::string> split(const std::string& s, char by);
 void chop(std::string& s);  // the last character, however many bytes
+void wipe(std::string& s);  // clears it for good: the memory it had holds nothing of it
 
 void ink(cairo_t* c, double a = 1);
 void amber(cairo_t* c, double a = 1);

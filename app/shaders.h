@@ -1,12 +1,15 @@
-// GLSL for scene.cpp. kCommon goes in front of everything.
+// GLSL for scene.cpp. kHead, the measures of the room (see measures() there) and kCommon go
+// in front of everything.
 #pragma once
 
 namespace cabin {
 
-inline const char* kCommon = R"(#version 310 es
+inline const char* kHead = R"(#version 310 es
 precision highp float; precision highp int;
 precision highp sampler2D;  // the default is low, which turns depth into steps
 precision highp sampler2DShadow; precision highp sampler2DArrayShadow; precision highp sampler3D;
+)";
+inline const char* kCommon = R"(
 layout(std140,binding=0) uniform Frame{
   mat4 vp,sunM; mat4 lampM[8]; vec4 lampPos[8],lampDir[8],lampCol[8];
   vec4 eye,right,up,fwd,sunDir,sunCol,sky,misc,tv,tvSize;
@@ -27,8 +30,8 @@ vec3 skyBase(vec3 d){
   return day*sky.x+dusk*sky.y+night*sky.z;
 }
 vec3 ground(){return vec3(.16,.21,.09)*(sunCol.rgb*max(sunDir.y,0.)*.5+skyBase(vec3(0,1,0))*.8);}
-vec3 indoors(vec3 p){return clamp(p,vec3(-6.5,-.6,-4.),vec3(6.5,2.9,4.2));}
-bool inside(vec3 p){return p.z>-4.02&&p.z<4.22&&abs(p.x)<6.52&&p.y<2.92;}
+vec3 indoors(vec3 p){return clamp(p,vec3(X0,-.6,Z0),vec3(X1,CEIL,Z1));}
+bool inside(vec3 p){return p.z>Z0-.02&&p.z<Z1+.02&&abs(p.x)<X1+.02&&p.y<CEIL+.02;}
 )";
 
 // Light arriving at a point. Needs sun, lamp and bounced-light textures.
@@ -36,7 +39,7 @@ inline const char* kLight = R"(
 layout(binding=2) uniform sampler2DShadow sunMap;
 layout(binding=3) uniform sampler2DArrayShadow lampMap;
 layout(binding=4) uniform sampler3D giR; layout(binding=5) uniform sampler3D giG; layout(binding=6) uniform sampler3D giB;
-const vec3 GI0=vec3(-6.5,-.45,-4.),GIS=vec3(13.,3.3,8.2);
+const vec3 GI0=vec3(X0,-.45,Z0),GIS=vec3(X1-X0,3.3,Z1-Z0);
 vec3 around(vec3 p,vec3 n){  // bounced light on a surface facing n
   if(!inside(p)){vec3 u=skyBase(vec3(0,1,0)),s=skyBase(normalize(vec3(n.x,.15,n.z+1e-3)));
     return n.y>0.?mix(s*.75,u,n.y):mix(s*.75,ground(),-n.y);}
@@ -71,7 +74,7 @@ vec3 ry(vec3 v,float a){float s=sin(a),o=cos(a);return vec3(v.x*o+v.z*s,v.y,v.z*
 vec3 rz(vec3 v,float a){float s=sin(a),o=cos(a);return vec3(v.x*o-v.y*s,v.x*s+v.y*o,v.z);}
 // The shopkeeper's joints. f tells how much a corner follows the head, m.z which part of an arm it is on, see keeper.cpp.
 void keeper(float f){
-  vec3 k=vec3(5.,.07,-2.65),q=p-k,u=n; float h=q.y,w=(min(f,.9)-.1)*1.25;
+  vec3 k=KEEPER+vec3(0,.07,0),q=p-k,u=n; float h=q.y,w=(min(f,.9)-.1)*1.25;
   if(f>.95) q.y-=m.y*pose[0].w*.9;
   if(w>.01){
     vec3 c=vec3(0,1.47,-.02),a=pose[0].xyz*w; q=c+ry(rx(rz(q-c,a.z),-a.y),a.x); u=ry(rx(rz(u,a.z),-a.y),a.x);
@@ -130,8 +133,8 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
     if(k>0.&&i!=7) spec+=c*k*norm*pow(max(dot(n,normalize(l+v)),0.),pw)*f0;
   }
   if(in_){
-    if(p.x<-6.02&&p.z>-2.97&&p.z<3.45&&p.y>.55&&p.y<2.2){  // the light strip above each shelf row
-      vec3 d=vec3(-6.2,.55+.33*(floor((p.y-.55)/.33)+1.)-.02,p.z)-p; float r=length(d.xy)+.02;
+    if(p.x<SHELF.x+.12&&p.z>SHELF.y-.02&&p.z<SHELF.z+.04&&p.y>.55&&p.y<2.2){  // the light strip above each shelf row
+      vec3 d=vec3(SHELF.x-.06,.55+.33*(floor((p.y-.55)/.33)+1.)-.02,p.z)-p; float r=length(d.xy)+.02;
       dif+=vec3(1.,.74,.46)*(.10+.14*max(dot(n,d/r),0.))*min(.16/r,2.5);
     }
     // the picture on the TV lights the room
@@ -148,12 +151,12 @@ vec3 shade(vec3 p,vec3 n,vec3 gn,vec3 alb,float rough,float f0,float through){
         vec2 e=(q.xy-tv.xy)/tvSize.xy; float b=blur*t*.35+.01; vec2 a=1.-smoothstep(1.-b/tvSize.xy,1.+b/tvSize.xy,abs(e));
         if(a.x*a.y>0.){vec3 c=textureLod(tvTex,clamp(vec2(e.x,-e.y)*.5+.5,0.,1.),clamp(log2(b*700.),0.,9.)).rgb; ref=mix(ref,c*c*1.6,a.x*a.y);}
       }
-      t=(-4.1-p.z)/r.z; q=p+r*t; float b=blur*t*.35+.02;
-      float a=smoothstep(-5.25-b,-5.25+b,q.x)*(1.-smoothstep(-3.15-b,-3.15+b,q.x))*(1.-smoothstep(2.25-b,2.25+b,q.y));
+      t=(Z0-.1-p.z)/r.z; q=p+r*t; float b=blur*t*.35+.02;
+      float a=smoothstep(PATIO.x-1.05-b,PATIO.x-1.05+b,q.x)*(1.-smoothstep(PATIO.x+1.05-b,PATIO.x+1.05+b,q.x))*(1.-smoothstep(2.25-b,2.25+b,q.y));
       ref=mix(ref,skyBase(normalize(vec3(r.x,max(r.y,.03),r.z)))*tvSize.z,a);
     }
     if(r.y>.02){
-      float t=(2.95-p.y)/r.y; vec3 q=p+r*t; float b=blur*t*.35+.02;
+      float t=(CEIL+.05-p.y)/r.y; vec3 q=p+r*t; float b=blur*t*.35+.02;
       float a=smoothstep(-1.-b,-1.+b,q.x)*(1.-smoothstep(1.-b,1.+b,q.x))*smoothstep(-1.75-b,-1.75+b,q.z)*(1.-smoothstep(-.35-b,-.35+b,q.z));
       ref=mix(ref,skyBase(r)*tvSize.z,a);
     }
@@ -221,13 +224,13 @@ void main(){
   else if(mat==10){rough=.22;f0=.045;}
   else if(mat==13){rough=.72;f0=.03;}  // the shopkeeper's flat facets
   else if(mat==11){c*=mix(.94,1.04,noise(uv*vec2(260.,30.)));rough=.8;}
-  else if(mat==0&&!inside(wp)&&abs(gn.y)<.5&&abs(wp.x)<6.75&&wp.z>-4.25&&wp.z<4.45&&(abs(gn.x)>.9?abs(wp.x)>6.65:wp.z<-4.15||wp.z>4.35)){  // the house has timber siding
+  else if(mat==0&&!inside(wp)&&abs(gn.y)<.5&&abs(wp.x)<X1+.25&&wp.z>Z0-.25&&wp.z<Z1+.25&&(abs(gn.x)>.9?abs(wp.x)>X1+.15:wp.z<Z0-.15||wp.z>Z1+.15)){  // the house has timber siding
     float s=fract(wp.y/.17),al=abs(gn.x)>.5?wp.z:wp.x,row=floor(wp.y/.17),b=floor((al+h2(vec2(row,1.))*3.)/3.2),id=h2(vec2(row,b)); vec2 w=vec2(wp.y*.8+id*9.,al*.4+id*31.);
     float g=grain(w),near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.);
     c=vec3(.235,.122,.062)*mix(.78,1.18,id)*mix(1.,mix(.74,1.1,g),.35+.65*near)*mix(.35,1.,smoothstep(0.,.07,s)); n=normalize(gn+vec3(0,-.16,0)); rough=.8; f0=.03;
   }else {float near=clamp(.004/max(length(fwidth(wp)),1e-5),0.,1.); float t=fbm((abs(gn.y)>.5?wp.xz:abs(gn.x)>.5?wp.zy:wp.xy)*38.); n=tilt(gn,t*.0016*near,1.); rough=.9;}
   vec3 x=shade(wp,n,gn,c,rough,f0,through);
-  vec3 pc=wp-vec3(4.28,1.04,3.80);
+  vec3 pc=wp-COMPUTER-vec3(0,.275,0);
   if(all(lessThan(abs(pc),vec3(.1165,.245,.258)))){  // the computer is lit from within: a strip in its roof and the rings of its fans
     vec2 l=vec2(.09,.235)-pc.xy; float r=dot(l,l)+.004,k=max(dot(n.xy,l/sqrt(r)),0.); float w=max(-n.z,0.)*smoothstep(.1,-.25,pc.z);
     x+=c*(vec3(.80,1.,.90)*(.10+k)*.030/(r+.035)+vec3(.10,.9,.45)*(.06+w*.5));
@@ -252,7 +255,7 @@ void main(){
     vec2 w=d.xz/(e+.13)*1.1+misc.x*vec2(.004,.002); float cl=fbm(w),k=smoothstep(.50,.80,cl)*smoothstep(.02,.18,e)*.85;
     vec3 lit=skyBase(vec3(0,1,0))*.9+sunCol.rgb*.16+skyBase(normalize(vec3(sunDir.x,.06,sunDir.z)))*.35; c=mix(c,lit*mix(1.,.72,smoothstep(.6,1.,cl)),k);
   }
-  for(int i=0;i<3;i++){  // mountains, far to near
+  if(e<.35) for(int i=0;i<3;i++){  // mountains, far to near; never that high, and straight up there is no direction to them
     float fi=float(i); float r=(.215-.055*fi)*(fbm(normalize(d.xz)*(2.2+fi*1.7)+fi*9.+3.)*1.35)+.012;
     if(e<r){vec3 m=mix(vec3(.30,.38,.40),vec3(.20,.30,.22),fi*.5)*(skyBase(vec3(0,1,0))*.8+sunCol.rgb*.12); c=mix(m,skyBase(vec3(d.x,.05,d.z)),.62-.17*fi);}
   }
@@ -344,7 +347,7 @@ void main(){
   }
   float beam=0.;
   if(sunCol.r+sunCol.b>0.){
-    vec3 ray=p,e=eye.xyz; float len=min(length(ray),12.); ray=normalize(ray); int cnt=0;
+    vec3 ray=p,e=eye.xyz; float len=min(length(ray),12.); ray=normalize(ray);
     for(int i=0;i<8;i++){vec3 q=e+ray*len*(float(i)+r0)/8.; if(!inside(q))continue; vec3 s=(sunM*vec4(q,1)).xyz*.5+.5; beam+=textureLod(sunMap,vec3(s.xy,s.z-.001),0.);}
     beam*=len/8.;
   }

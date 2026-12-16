@@ -8,7 +8,7 @@ for building by hand, for developing, and for when something goes wrong.
     sudo pacman -S --needed base-devel wayland libxkbcommon libepoxy mesa \
         sdl3 pango cairo libpng libjxl librsvg xorg-xwayland libxcb xcb-util-wm \
         kwin polkit-kde-agent xdg-desktop-portal-gtk alacritty \
-        pacman-contrib archlinux-appstream-data mpv yt-dlp
+        pacman-contrib archlinux-appstream-data mpv yt-dlp ffmpeg curl
     sudo pacman -S --needed vulkan-radeon btop flatpak paru   # optional
 
 Wayland protocol files are included in `protocols/`. GL must run on EGL and

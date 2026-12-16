@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 #include "relative-pointer-unstable-v1-client.h"
 
@@ -19,9 +20,25 @@ struct HostKeys::Impl {
     if (!k->relMan_ && !strcmp(iface, "zwp_relative_pointer_manager_v1"))
       k->relMan_ = static_cast<zwp_relative_pointer_manager_v1*>(wl_registry_bind(r, name, &zwp_relative_pointer_manager_v1_interface, 1));
   }
-  // The pointer can come and go: USB mice, or KWin still starting up.
+  // The pointer and the keyboard can come and go: USB ones, or KWin still starting up.
   static void capabilities(void* d, wl_seat* s, uint32_t caps) {
     auto* k = static_cast<HostKeys*>(d);
+    bool keys = caps & WL_SEAT_CAPABILITY_KEYBOARD;
+    if (keys && !k->kb_) {
+      static const wl_keyboard_listener kl = {
+          Impl::keymap,
+          [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
+          [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
+          [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t) {},
+          [](void* d, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t group) { static_cast<HostKeys*>(d)->layout = group; },
+          nullptr,  // repeat_info: never sent to version 1
+      };
+      k->kb_ = wl_seat_get_keyboard(s);
+      wl_keyboard_add_listener(k->kb_, &kl, k);
+    } else if (!keys && k->kb_) {
+      wl_keyboard_destroy(k->kb_);
+      k->kb_ = nullptr;
+    }
     bool has = caps & WL_SEAT_CAPABILITY_POINTER;
     if (has && !k->ptr_ && k->relMan_) {
       static const wl_pointer_listener pl = {
@@ -60,7 +77,8 @@ struct HostKeys::Impl {
       void* m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
       if (m != MAP_FAILED) {
         auto* s = static_cast<const char*>(m);
-        k->keymap.assign(s, strnlen(s, size));
+        std::string text(s, strnlen(s, size));
+        if (text != k->keymap) k->keymap = std::move(text), k->changed = true;
         munmap(m, size);
       }
     }
@@ -82,17 +100,9 @@ void HostKeys::init(wl_display* host) {
   if (!seat_) return;
   static const wl_seat_listener sl = {Impl::capabilities, nullptr};
   wl_seat_add_listener(seat_, &sl, this);
-  kb_ = wl_seat_get_keyboard(seat_);
-  static const wl_keyboard_listener kl = {
-      Impl::keymap,
-      [](void*, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {},
-      [](void*, wl_keyboard*, uint32_t, wl_surface*) {},
-      [](void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t) {},
-      [](void* d, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t group) { static_cast<HostKeys*>(d)->layout = group; },
-      nullptr,  // repeat_info: never sent to version 1
-  };
-  wl_keyboard_add_listener(kb_, &kl, this);
-  wl_display_roundtrip_queue(host, queue_);
+  wl_display_roundtrip_queue(host, queue_);  // what the seat has
+  wl_display_roundtrip_queue(host, queue_);  // and the keyboard's layout
+  changed = false;
 }
 
 bool HostKeys::canLock() const { return !relMan_ || (kind_ == Kind::Mouse && seconds() - lastRel_ < 2); }

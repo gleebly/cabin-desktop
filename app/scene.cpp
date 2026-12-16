@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -84,6 +85,26 @@ void shadowTexture(GLenum target) {
   for (GLenum p : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(target, p, GL_CLAMP_TO_EDGE);
 }
 
+bool complete() { return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE; }
+bool canDraw(GLenum fmt) {  // into textures of this kind
+  GLuint t = texture2D(fmt, 4, 4, GL_NEAREST), f = framebuffer(t);
+  bool ok = complete();
+  glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &f), glDeleteTextures(1, &t);
+  return ok;
+}
+
+// room.h for the shaders.
+std::string measures() {
+  std::string s;
+  auto num = [](float v) { char b[32]; std::snprintf(b, sizeof b, "%.6f", double(v)); return std::string(b); };
+  auto one = [&](const char* n, float v) { s += std::string("const float ") + n + "=" + num(v) + ";\n"; };
+  auto vec = [&](const char* n, V3 v) { s += std::string("const vec3 ") + n + "=vec3(" + num(v.x) + "," + num(v.y) + "," + num(v.z) + ");\n"; };
+  one("X0", kX0), one("X1", kX1), one("Z0", kZ0), one("Z1", kZ1), one("CEIL", kCeil);
+  vec("SHELF", {kShelfX, kShelfZ, kShelfZ + kBays * kBayW});  // x, and from where to where in z
+  vec("PATIO", kPatio), vec("COMPUTER", kComputer), vec("KEEPER", kKeeper);
+  return s;
+}
+
 }  // namespace
 
 V3 Scene::sunDirection(float hour) {  // up at 5:30 on the right, down at 19:00 on the left
@@ -95,7 +116,8 @@ bool Scene::init(const Mesh& room, std::string* err) {
   GLint major = 0, minor = 0;
   glGetIntegerv(GL_MAJOR_VERSION, &major), glGetIntegerv(GL_MINOR_VERSION, &minor);
   if (major * 10 + minor < 31) { *err = "Cabin needs OpenGL ES 3.1 or newer"; return false; }
-  const std::string common = kCommon, light = kLight, shade = kShade;
+  if (!canDraw(GL_RGBA16F) || !canDraw(GL_R11F_G11F_B10F)) { *err = "This graphics card or its driver cannot draw in high precision (GL_EXT_color_buffer_float), which Cabin needs"; return false; }
+  const std::string common = kHead + measures() + kCommon, light = kLight, shade = kShade;
   auto full = [&](const char* fs) { return program({{GL_VERTEX_SHADER, common + kFullVS}, {GL_FRAGMENT_SHADER, common + fs}}, err); };
   if (!(mesh_ = program({{GL_VERTEX_SHADER, common + kMeshVS}, {GL_FRAGMENT_SHADER, common + light + shade + kMeshFS}}, err)) ||
       !(hull_ = program({{GL_VERTEX_SHADER, common + kMeshVS}, {GL_FRAGMENT_SHADER, kDepthFS}}, err)) ||
@@ -169,7 +191,7 @@ void Scene::resize(int w, int h) {
   glDeleteRenderbuffers(1, &t.msColor), glDeleteRenderbuffers(1, &t.msDepth);
   glDeleteTextures(1, &t.color), glDeleteTextures(1, &t.depth), glDeleteTextures(2, t.half), glDeleteTextures(2, t.mir), glDeleteTextures(kGlowLevels, t.glow);
   t.msFbo = t.msColor = t.msDepth = 0;
-  t.levels = simple ? 1 : 7;
+  t.levels = simple ? 1 : std::min(7, 1 + int(std::log2(float(std::max(w, h)))));
   glGenTextures(1, &t.color), glBindTexture(GL_TEXTURE_2D, t.color), glTexStorage2D(GL_TEXTURE_2D, t.levels, GL_RGBA16F, w, h);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t.levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR), glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   for (GLenum p : {GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T}) glTexParameteri(GL_TEXTURE_2D, p, GL_CLAMP_TO_EDGE);
@@ -177,16 +199,18 @@ void Scene::resize(int w, int h) {
   t.depth = texture2D(GL_DEPTH_COMPONENT24, w, h, GL_NEAREST);
   t.fbo = framebuffer(t.color);
   glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, t.depth, 0);
+  bool ok = complete();
   if (t.samples) {
     glGenFramebuffers(1, &t.msFbo), glBindFramebuffer(GL_FRAMEBUFFER, t.msFbo);
     glGenRenderbuffers(1, &t.msColor), glBindRenderbuffer(GL_RENDERBUFFER, t.msColor), glRenderbufferStorageMultisample(GL_RENDERBUFFER, t.samples, GL_RGBA16F, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, t.msColor);
     glGenRenderbuffers(1, &t.msDepth), glBindRenderbuffer(GL_RENDERBUFFER, t.msDepth), glRenderbufferStorageMultisample(GL_RENDERBUFFER, t.samples, GL_DEPTH_COMPONENT24, w, h);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, t.msDepth);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) std::fprintf(stderr, "cabin: the GPU cannot smooth edges at %dx%d\n", w, h), t.samples = 0;
+    if (!complete()) std::fprintf(stderr, "cabin: the GPU cannot smooth edges at %dx%d\n", w, h), t.samples = 0;
   }
-  for (int i = 0; i < 2; ++i) t.half[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), t.halfFbo[i] = framebuffer(t.half[i]), t.mir[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), t.mirFbo[i] = framebuffer(t.mir[i]);
-  for (int i = 0; i < kGlowLevels; ++i) t.glow[i] = texture2D(GL_R11F_G11F_B10F, std::max(1, w >> (i + 1)), std::max(1, h >> (i + 1)), GL_LINEAR), t.glowFbo[i] = framebuffer(t.glow[i]);
+  for (int i = 0; i < 2 && !simple; ++i) t.half[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), t.halfFbo[i] = framebuffer(t.half[i]), t.mir[i] = texture2D(GL_RGBA16F, (w + 1) / 2, (h + 1) / 2, GL_LINEAR), t.mirFbo[i] = framebuffer(t.mir[i]);
+  for (int i = 0; i < kGlowLevels; ++i) t.glow[i] = texture2D(GL_R11F_G11F_B10F, std::max(1, w >> (i + 1)), std::max(1, h >> (i + 1)), GL_LINEAR), t.glowFbo[i] = framebuffer(t.glow[i]), ok &= complete();
+  if (!ok) std::fprintf(stderr, "cabin: the GPU cannot draw the room at %dx%d\n", w, h);
 }
 
 void Scene::light(float hour) {
@@ -276,7 +300,8 @@ void Scene::begin(const View& v) {
   bool out = c.pos.z < kZ0 - .1f || c.pos.z > kZ1 + .2f;
   // Eyes adjust on the way out; from inside, the garden is shown darker than it would be.
   float want = out ? mix(2.6f, .42f, f_.sky[0]) : mix(2.2f, 2.75f, f_.sky[0]), dim = out ? 1 : mix(1.25f, .36f, smooth(0, 1, f_.sky[0] + f_.sky[1] * .7f));
-  float step = jump || !f_.sky[3] ? 1 : .05f;
+  float dt = std::clamp(v.seconds - lastSeconds_, 0.f, .1f), step = jump || !f_.sky[3] ? 1 : 1 - std::pow(.95f, dt * 60);
+  lastSeconds_ = v.seconds;
   f_.sky[3] += (want - f_.sky[3]) * step, f_.tvSize[2] += (dim - f_.tvSize[2]) * step;
   float sec = v.seconds, flicker = .86f + .07f * std::sin(sec * 9.1f + std::sin(sec * 3.7f) * 2) + .05f * std::sin(sec * 17.3f + 1) + .06f * std::sin(sec * 5.3f + std::sin(sec * 1.9f) * 3);
   set(f_.lampCol[kFireLamp], fire_ * flicker);

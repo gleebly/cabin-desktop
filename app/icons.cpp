@@ -1,9 +1,10 @@
 #include "icons.h"
 
-#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -39,60 +40,79 @@ std::string hostTheme(const std::string& home) {  // KDE's setting; others fall 
 
 }  // namespace
 
-void IconIndex::build() {
-  built_ = true;
-  index_.clear();
-  std::string home = env("HOME", "/");
-  std::vector<std::string> bases{env("XDG_DATA_HOME", home + "/.local/share"), "/usr/local/share", "/usr/share", "/var/lib/flatpak/exports/share"};
-  bases.push_back(bases[0] + "/flatpak/exports/share");
-  auto add = [&](const fs::path& p, int themeScore) {
+IconIndex::Index IconIndex::build(const std::string& theme, const std::string& userData) {
+  Index x;
+  std::vector<std::string> bases{userData, "/usr/local/share", "/usr/share", "/var/lib/flatpak/exports/share", userData + "/flatpak/exports/share"};
+  auto add = [&](const fs::directory_entry& f, int themeScore) {
+    const fs::path& p = f.path();
     std::string ext = p.extension().string();
     if (ext != ".svg" && ext != ".png" && ext != ".svgz") return;
+    std::error_code ec;
+    if (f.is_symlink(ec) && !f.exists(ec)) return;  // leads nowhere
     int score = themeScore + sizeScore(p.string(), ext);
-    auto& e = index_[p.stem().string()];
+    auto& e = x.icons[p.stem().string()];
     if (e.path.empty() || score > e.score) e = {p.string(), score};
   };
   // An app's own icon in hicolor beats a generic fallback theme, but not the user's theme.
-  std::vector<std::pair<std::string, int>> themes{{hostTheme(home), 3000}, {"hicolor", 2000}, {"breeze", 1000}, {"Adwaita", 500}};
+  // What else is in there, such as status icons for the tray, is better than nothing.
+  const std::vector<std::pair<std::string, int>> themes{{theme, 3000}, {"hicolor", 2000}, {"breeze", 1000}, {"Adwaita", 500}};
   for (auto& b : bases) {
     std::error_code ec;
     for (auto& [t, s] : themes) {
       if (t.empty() || t.find('/') != std::string::npos) continue;
       for (fs::recursive_directory_iterator it(fs::path(b) / "icons" / t, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
-        if (it->path().string().find("/apps/") != std::string::npos || t != "hicolor") add(it->path(), s);
+        add(*it, t != "hicolor" || it->path().string().find("/apps/") != std::string::npos ? s : 100);
     }
     ec.clear();
-    for (fs::directory_iterator it(fs::path(b) / "pixmaps", ec), end; !ec && it != end; it.increment(ec)) add(it->path(), 0);
+    for (fs::directory_iterator it(fs::path(b) / "pixmaps", ec), end; !ec && it != end; it.increment(ec)) add(*it, 0);
   }
+  std::error_code ec, ec2;
+  for (fs::directory_iterator repo("/usr/share/swcatalog/icons", ec), end; !ec && repo != end; repo.increment(ec))
+    for (fs::directory_iterator it(repo->path() / "128x128", ec2), stop; !ec2 && it != stop; it.increment(ec2)) {
+      // "package_icon.jxl"; of several icons, the one named like the package is the main one
+      std::string f = it->path().stem().string();
+      auto cut = f.find('_');
+      if (cut == std::string::npos) continue;
+      auto& e = x.catalogue[f.substr(0, cut)];
+      if (e.empty() || f.substr(cut + 1) == f.substr(0, cut)) e = it->path().string();
+    }
+  return x;
+}
+
+void IconIndex::refresh() {
+  if (next_.valid()) { again_ = true; return; }
+  std::string home = env("HOME", "/");
+  next_ = std::async(std::launch::async, build, hostTheme(home), env("XDG_DATA_HOME", home + "/.local/share"));
+}
+bool IconIndex::renewed() {
+  if (!next_.valid() || next_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+  index_ = next_.get();
+  if (std::exchange(again_, false)) refresh();
+  return true;
+}
+const IconIndex::Index& IconIndex::index() {
+  if (!index_) {
+    if (!next_.valid()) refresh();
+    index_ = next_.get();
+  }
+  return *index_;
 }
 
 std::string IconIndex::find(const std::string& icon) {
   if (icon.empty()) return "";
   std::error_code ec;
   if (icon[0] == '/') return fs::exists(icon, ec) ? icon : "";
-  if (!built_) build();
-  auto it = index_.find(icon);
-  if (it == index_.end()) it = index_.find(fs::path(icon).stem().string());  // "name.png" is common but wrong
-  return it == index_.end() ? "" : it->second.path;
+  auto& all = index().icons;
+  auto it = all.find(icon);
+  if (it == all.end()) it = all.find(fs::path(icon).stem().string());  // "name.png" is common but wrong
+  return it == all.end() ? "" : it->second.path;
 }
 
 std::string IconIndex::ofPackage(const std::string& name) {
-  if (catalogue_.empty()) {
-    catalogue_[""];
-    std::error_code ec, ec2;
-    for (fs::directory_iterator repo("/usr/share/swcatalog/icons", ec), end; !ec && repo != end; repo.increment(ec))
-      for (fs::directory_iterator it(repo->path() / "128x128", ec2), stop; !ec2 && it != stop; it.increment(ec2)) {
-        // "package_icon.jxl"; of several icons, the one named like the package is the main one
-        std::string f = it->path().stem().string();
-        auto cut = f.find('_');
-        if (cut == std::string::npos) continue;
-        auto& e = catalogue_[f.substr(0, cut)];
-        if (e.empty() || f.substr(cut + 1) == f.substr(0, cut)) e = it->path().string();
-      }
-  }
   if (std::string p = find(name); !p.empty()) return p;
-  auto it = catalogue_.find(name);
-  return it == catalogue_.end() ? "" : it->second;
+  auto& all = index().catalogue;
+  auto it = all.find(name);
+  return it == all.end() ? "" : it->second;
 }
 
 }  // namespace cabin

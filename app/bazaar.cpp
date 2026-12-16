@@ -1,6 +1,7 @@
 #include "bazaar.h"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <pango/pangocairo.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -10,9 +11,12 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <utility>
+
+#include "words.h"
 
 extern char** environ;
 
@@ -23,10 +27,6 @@ constexpr double kW = kPanelW, kH = kPanelH, kSide = 712, kRowH = 60, kListY = 1
 constexpr int kShown = 8;
 const std::string kAsk = "\x02password\x02";  // what sudo prints when it wants the password
 
-void wipe(std::string& s) {
-  explicit_bzero(s.data(), s.size());
-  s.clear();
-}
 }  // namespace
 
 // ---- answers and progress ---------------------------------------------------------
@@ -140,8 +140,8 @@ void Bazaar::jobOutput() {
       i = e;
     } else if (ch == '\r' || ch == '\n') {
       if (!job_.line.empty()) jobLine(std::exchange(job_.line, ""));
-    } else if (static_cast<unsigned char>(ch) >= 32) {
-      job_.line += ch;
+    } else if (static_cast<unsigned char>(ch) >= 32 || ch == '\t') {
+      job_.line += ch == '\t' ? ' ' : ch;
     }
   }
   dirty_ = true;
@@ -162,8 +162,7 @@ void Bazaar::jobLine(std::string s) {
   char verb[24] = "";
   std::string what = s;
   if (std::sscanf(s.c_str(), "(%d/%d) %23s", &i, &n, verb) == 3) {
-    auto sp = s.find(") ");
-    what = s.substr(sp + 2);
+    what = s.substr(s.find(verb, s.find(')')));
     what[0] = char(std::toupper(what[0]));
     if (n > 0) job_.part = (float(i - 1) + (bar ? std::max(0.f, job_.part) : 1)) / float(n);
     job_.stage = what;
@@ -174,7 +173,7 @@ void Bazaar::jobLine(std::string s) {
     job_.stage = s.substr(s.find(' ') + 1), job_.part = -1;
   }
   while (!job_.stage.empty() && job_.stage.back() == '.') job_.stage.pop_back();
-  if (s.starts_with("error:")) job_.trouble = s.substr(7);
+  if (auto e = errorText(s); !e.empty()) job_.trouble = e;
   if (bar && !job_.log.empty() && job_.log.back() == s) return;
   job_.log.push_back(s);
   if (job_.log.size() > 60) job_.log.pop_front();
@@ -185,8 +184,9 @@ void Bazaar::submit() {
   password_ += '\n';
   for (size_t at = 0; at < password_.size();) {
     ssize_t n = write(job_.fd, password_.data() + at, password_.size() - at);
-    if (n <= 0) break;
-    at += size_t(n);
+    if (n > 0) { at += size_t(n); continue; }
+    pollfd p{job_.fd, POLLOUT, 0};
+    if (errno != EINTR && (errno != EAGAIN || ::poll(&p, 1, 500) <= 0)) break;  // it reads this at once, or is gone
   }
   wipe(password_);
   job_.asking = false;
@@ -275,7 +275,7 @@ void Bazaar::key(SDL_Scancode sc, const std::string& text) {
       job_.cancelled = true, job_.asking = false;
       wipe(password_);
       if (write(job_.fd, "\x03", 1) != 1) kill(-job_.pid, SIGINT);
-    } else if (password_.size() < 250) {
+    } else if (password_.size() + text.size() <= 250) {
       password_.reserve(256);  // never moved, so wiping it leaves no copies
       password_ += text;
     }
@@ -336,9 +336,10 @@ void Bazaar::poll(double now) {
       if (f.size() >= 6) rows_.push_back({f[0], f[1], f[2], f[4], f[5], f[3] == "1"});
     }
     loading_ = false;
-    int at = 0;
+    int at = -1;
     for (size_t i = 0; i < rows_.size(); ++i) if (id(rows_[i]) == was) at = int(i);
     Step keep = step_;
+    if (keep == Step::Confirm && (plan_ == Do::Update ? rows_.empty() : at < 0)) keep = Step::Browse;  // the question was about something else
     choose(at);
     step_ = keep;
     infoAt_ = now;
@@ -493,9 +494,10 @@ void Bazaar::paintSide(cairo_t* c) {
       for (char ch : list) commas += ch == ' ' ? ", " : std::string(1, ch);
       y += put(c, commas, 13, false, x, y, w, 6) + 10;
     }
-    if (shown.source == "aur" && !rem && plan_ != Do::Update) {
+    bool aur = plan_ == Do::Update ? std::any_of(rows_.begin(), rows_.end(), [](auto& r) { return r.source == "aur"; }) : shown.source == "aur" && !rem;
+    if (aur) {
       amber(c);
-      put(c, "Packages in the AUR are written by other users and not checked by Arch. Only install what you trust.", 14, false, x, y + 4, w, 4);
+      put(c, plan_ == Do::Update ? "Some of these are from the AUR: written by other users and not checked by Arch." : "Packages in the AUR are written by other users and not checked by Arch. Only install what you trust.", 14, false, x, y + 4, w, 4);
     }
     double bw = (w - 10) / 2;
     button(c, x, kH - 112, bw, "Back", "Esc", 0, [this] { step_ = Step::Browse, dirty_ = true; });
@@ -610,7 +612,7 @@ void Bazaar::paintAll(cairo_t* c) {
 }
 
 void Bazaar::draw(Renderer& r, int w, int h) {
-  if (!open_) return;
+  if (!open_ || w <= 0 || h <= 0) return;
   double s = std::min(h / 860.0, w / 1220.0);
   if (s != s_) s_ = s, dirty_ = true;
   int cw = int(std::ceil(kW * s)), ch = int(std::ceil(kH * s));

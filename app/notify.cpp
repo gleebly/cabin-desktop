@@ -4,32 +4,9 @@
 
 #include <algorithm>
 
+#include "words.h"
+
 namespace cabin {
-namespace {
-
-// Bodies may carry simple markup; the toast is plain text on one line.
-std::string plain(const std::string& s) {
-  std::string o;
-  bool tag = false;
-  for (char c : s) {
-    if (c == '<') tag = true;
-    else if (c == '>' && tag) tag = false;
-    else if (!tag) o += c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
-  }
-  for (auto [from, to] : {std::pair{"&lt;", "<"}, std::pair{"&gt;", ">"}, std::pair{"&quot;", "\""}, std::pair{"&amp;", "&"}})
-    for (size_t i; (i = o.find(from)) != std::string::npos;) {
-      o.replace(i, std::char_traits<char>::length(from), to);
-      if (*to == '&') break;  // "&amp;amp;" must not loop
-    }
-  if (o.size() > 140) {
-    size_t n = 137;
-    while (n && (o[n] & 0xC0) == 0x80) --n;  // do not cut a UTF-8 character in half
-    o = o.substr(0, n) + "...";
-  }
-  return o;
-}
-
-}  // namespace
 
 struct Notifier::Impl {
   static int notify(sd_bus_message* m, void* d, sd_bus_error*) {
@@ -41,9 +18,9 @@ struct Notifier::Impl {
     if (r >= 0) r = sd_bus_message_skip(m, "asa{sv}");
     if (r >= 0) r = sd_bus_message_read(m, "i", &timeout);
     if (r < 0) return r;
-    std::string text = plain(summary), b = plain(body);
+    std::string text = oneLine(summary), b = plainText(body);  // only the body may carry markup
     if (!b.empty()) text += ": " + b;
-    n->show_(plain(text), timeout > 0 ? std::clamp(timeout / 1000.0, 2.0, 15.0) : 6);
+    n->show_(shorten(text, 140), timeout > 0 ? std::clamp(timeout / 1000.0, 2.0, 15.0) : 6);
     return sd_bus_reply_method_return(m, "u", replaces ? replaces : n->next_++);
   }
   static int caps(sd_bus_message* m, void*, sd_bus_error*) { return sd_bus_reply_method_return(m, "as", 1, "body"); }
