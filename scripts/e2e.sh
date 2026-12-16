@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offscreen end-to-end test with real Wayland clients. Needs alacritty.
-# Screenshots land in build/e2e/.
+# Screenshots land in build/e2e/. X11 and game input are covered by e2e-x11.sh.
 set -eu
 cd "$(dirname "$0")/.."
 bin=${CABIN_BIN:-build/cabin}

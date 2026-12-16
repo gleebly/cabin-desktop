@@ -12,10 +12,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 
 #include "compositor.h"
 #include "desktop.h"
+#include "hostkeys.h"
+#include "icons.h"
 #include "modes.h"
 #include "render.h"
 #include "slots.h"
@@ -119,7 +122,9 @@ class Cabin {
       if (!opt.script.empty()) runScript();
       reap();
       update(dt);
+      benchBegin();
       draw();
+      benchEnd();
       for (auto& p : shots)
         if (!savePng(p, w, h)) fail("cannot write " + p);
       shots.clear();
@@ -136,7 +141,13 @@ class Cabin {
   Renderer r;
   ModeMachine modes;
   SlotTable table;
+  HostKeys hostKeys;
+  IconIndex icons;
+  SDL_Cursor* appCursor = nullptr;
+  uint32_t cursorSerial = 0;
+  bool cursorShown = true, wasLocked = false;
   std::vector<DesktopApp> apps;
+  std::vector<std::string> iconOf;  // parallel to apps
   std::vector<int> bays[kShelves];
   int page[kShelves] = {};
   Metrics metrics;
@@ -189,17 +200,19 @@ class Cabin {
     CompositorEvents ev;
     ev.mapped = [this](WindowId id, pid_t pid) { onMapped(id, pid); };
     ev.unmapped = [this](WindowId id) { onUnmapped(id); };
-    if (!r.init(&err) || !wl.init(opt.tvW, opt.tvH, refresh, ev, &err)) { fail(err); return false; }
-    std::fprintf(stderr, "cabin: apps connect to WAYLAND_DISPLAY=%s, dmabuf %s\n", wl.socketName().c_str(), wl.dmabufSupported() ? "on" : "off (software copies)");
+    hostKeys.init(static_cast<wl_display*>(SDL_GetPointerProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)));
+    if (!r.init(&err) || !wl.init(opt.tvW, opt.tvH, refresh, hostKeys.keymap, ev, &err)) { fail(err); return false; }
+    std::fprintf(stderr, "cabin: WAYLAND_DISPLAY=%s DISPLAY=%s, dmabuf %s, keyboard layout %s\n", wl.socketName().c_str(), wl.x11Display().c_str(),
+                 wl.dmabufSupported() ? "on" : "off (software copies)", hostKeys.keymap.empty() ? "from XKB_DEFAULT_*" : "from the host");
 
     if (getenv("CABIN_PRIVATE_BUS")) {  // set by run.sh; on the host's bus this would hijack host services
       AppCase c;
       c.name = "dbus-update-activation-environment";
-      c.argv = {c.name, "WAYLAND_DISPLAY=" + wl.socketName(), "DISPLAY=", "XDG_CURRENT_DESKTOP=Cabin", "XDG_SESSION_TYPE=wayland"};
+      c.argv = {c.name, "WAYLAND_DISPLAY=" + wl.socketName(), "DISPLAY=" + wl.x11Display(), "XAUTHORITY=" + wl.x11Auth(), "XDG_CURRENT_DESKTOP=Cabin", "XDG_SESSION_TYPE=wayland"};
       spawn(c);
     }
     apps = scanDesktopApps();
-    for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i));
+    for (size_t i = 0; i < apps.size(); ++i) bays[apps[i].shelf].push_back(int(i)), iconOf.push_back(icons.find(apps[i].icon));
     r.paint(idle, 1280, 720, [&](cairo_t* c) {
       cairo_pattern_t* g = cairo_pattern_create_radial(640, 300, 40, 640, 360, 800);
       cairo_pattern_add_color_stop_rgb(g, 0, .07, .30, .28);
@@ -230,15 +243,16 @@ class Cabin {
     for (char** e = environ; *e; ++e) {
       std::string s = *e, k = s.substr(0, s.find('='));
       bool drop = false;
-      for (auto* d : {"WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER",
+      for (auto* d : {"WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "GDK_BACKEND", "QT_QPA_PLATFORM", "SDL_VIDEODRIVER",
                       "SDL_VIDEO_DRIVER", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID", "WAYLAND_SOCKET"})
         drop |= k == d;
       if (!drop) env.push_back(s);
     }
-    for (auto* s : {"XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=Cabin", "GDK_BACKEND=wayland", "QT_QPA_PLATFORM=wayland", "SDL_VIDEODRIVER=wayland",
-                    "SDL_VIDEO_DRIVER=wayland", "MOZ_ENABLE_WAYLAND=1", "ELECTRON_OZONE_PLATFORM_HINT=wayland"})
+    // SDL and GTK choose for themselves: forcing Wayland breaks X11-only games that bundle them.
+    for (auto* s : {"XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=Cabin", "QT_QPA_PLATFORM=wayland;xcb", "MOZ_ENABLE_WAYLAND=1", "ELECTRON_OZONE_PLATFORM_HINT=auto"})
       env.push_back(s);
     env.push_back("WAYLAND_DISPLAY=" + wl.socketName());
+    if (auto d = wl.x11Display(); !d.empty()) env.push_back("DISPLAY=" + d), env.push_back("XAUTHORITY=" + wl.x11Auth());
     std::vector<char*> ep, ap;
     for (auto& s : env) ep.push_back(s.data());
     ep.push_back(nullptr);
@@ -281,34 +295,35 @@ class Cabin {
     if (table.active < 0) modes.leave();  // a promoted app may still be loading; wait for it
   }
 
-  void launch(std::string name, std::vector<std::string> argv, std::string dir = "") {
+  void launch(std::string name, std::vector<std::string> argv, std::string dir = "", std::string icon = "") {
     if (argv.empty()) { say("Cannot run " + name + ": bad Exec line"); return; }
     AppCase c;
     c.name = name;
     c.argv = std::move(argv);
     c.dir = std::move(dir);
+    c.icon = icons.find(icon);
     int i = table.place(std::move(c));
     if (i < 0) { say("Table is full: " + name + " will start when a slot frees up"); return; }
     table.show(i);
     startSlot(i);
     if (table.slots[i]) say("Starting " + name + " in slot " + std::to_string(i + 1));
   }
-  void launchInTerminal(const std::string& name, std::vector<std::string> cmd, const std::string& dir = "") {
+  void launchInTerminal(const std::string& name, std::vector<std::string> cmd, const std::string& dir = "", const std::string& icon = "utilities-terminal") {
     const char* pref = getenv("CABIN_TERMINAL");
     for (std::string t : {pref ? pref : "", "kitty", "foot", "alacritty", "konsole"}) {
       if (t.empty() || findProgram(t).empty()) continue;
       std::vector<std::string> a{t};
       if (!cmd.empty() && t != "kitty" && t != "foot") a.push_back("-e");
       a.insert(a.end(), cmd.begin(), cmd.end());
-      launch(name, a, dir);
+      launch(name, a, dir, icon);
       return;
     }
     say("No terminal found; set CABIN_TERMINAL");
   }
   void launchApp(const DesktopApp& a) {
     auto argv = execToArgv(a);
-    if (a.terminal && !argv.empty()) launchInTerminal(a.name, argv, a.path);
-    else launch(a.name, argv, a.path);
+    if (a.terminal && !argv.empty()) launchInTerminal(a.name, argv, a.path, a.icon);
+    else launch(a.name, argv, a.path, a.icon);
   }
 
   static bool descends(pid_t pid, pid_t ancestor) {
@@ -336,6 +351,12 @@ class Cabin {
     c.name = !info.title.empty() ? info.title : !info.appId.empty() ? info.appId : "Window";
     c.pid = pid;
     c.window = id;
+    for (auto& s : table.slots)  // same app, same cover
+      if (s && s->pid > 0 && descends(pid, s->pid)) c.icon = s->icon;
+    std::string cls = info.appId;
+    if (c.icon.empty()) c.icon = icons.find(cls);
+    std::transform(cls.begin(), cls.end(), cls.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
+    if (c.icon.empty()) c.icon = icons.find(cls);
     if (table.place(c) < 0) say(c.name + " is waiting for a free slot");
   }
   void onUnmapped(WindowId id) {
@@ -370,6 +391,9 @@ class Cabin {
       case SDL_EVENT_MOUSE_MOTION:
         if (modes.mode() == Mode::Walk) {
           if (captured) turn(e.motion.xrel * .0022f, -e.motion.yrel * .0022f);
+        } else if (modes.appHasInput()) {
+          wl.pointerRelative(e.motion.xrel, e.motion.yrel, ms());
+          if (!wl.pointerLocked()) pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
         } else {
           pointer(e.motion.x * SDL_GetWindowPixelDensity(win), e.motion.y * SDL_GetWindowPixelDensity(win));
         }
@@ -478,12 +502,56 @@ class Cabin {
     WindowId want = modes.appHasInput() ? table.activeWindow() : 0;
     static WindowId had = 0;
     wl.focus(want);
-    if (want && want != had) {
+    static uint32_t layout = 0;
+    if (want && (want != had || layout != hostKeys.layout)) {
       SDL_Keymod m = SDL_GetModState();
-      wl.setLocks(m & SDL_KMOD_CAPS, m & SDL_KMOD_NUM);
-      pointer(mx, my);
+      wl.setLocks(m & SDL_KMOD_CAPS, m & SDL_KMOD_NUM, layout = hostKeys.layout);
     }
+    if (want && want != had) pointer(mx, my);
     had = want;
+  }
+
+  // Shows the app's cursor over the TV and hands the mouse to games that lock it.
+  void syncCursor() {
+    bool app = modes.appHasInput(), locked = app && wl.pointerLocked();
+    if (wasLocked && !locked && modes.mode() != Mode::Walk) {
+      if (double x, y; wl.takeCursorHint(&x, &y)) {  // back to where the game left it
+        float t = std::tan(kFov / 2) * tvDistance(), a = float(w) / float(h), d = SDL_GetWindowPixelDensity(win);
+        mx = ((float(x) / float(opt.tvW) - .5f) * kTvW / (a * t) + 1) / 2 * float(w);
+        my = ((float(y) / float(opt.tvH) - .5f) * kTvH / t + 1) / 2 * float(h);
+        SDL_WarpMouseInWindow(win, mx / d, my / d);
+      }
+    }
+    wasLocked = locked;
+    const Cursor& c = wl.cursor();
+    Cursor::Kind kind = app ? c.kind : Cursor::Default;
+    if (kind == Cursor::Image && (c.serial != cursorSerial || !appCursor)) {
+      std::vector<uint32_t> px = c.argb;
+      for (auto& p : px)  // SDL wants straight alpha
+        if (uint32_t al = p >> 24; al && al < 255) {
+          auto un = [&](int sh) { return std::min(255u, ((p >> sh) & 255) * 255 / al) << sh; };
+          p = al << 24 | un(16) | un(8) | un(0);
+        }
+      SDL_Surface* s = SDL_CreateSurfaceFrom(c.w, c.h, SDL_PIXELFORMAT_ARGB8888, px.data(), c.w * 4);
+      SDL_Cursor* n = s ? SDL_CreateColorCursor(s, std::clamp(c.hotX, 0, c.w - 1), std::clamp(c.hotY, 0, c.h - 1)) : nullptr;
+      SDL_DestroySurface(s);
+      if (n) {
+        SDL_SetCursor(n);
+        if (appCursor) SDL_DestroyCursor(appCursor);
+        appCursor = n;
+      }
+      cursorSerial = c.serial;
+    } else if (kind != Cursor::Image && appCursor) {
+      SDL_SetCursor(SDL_GetDefaultCursor());
+      SDL_DestroyCursor(appCursor);
+      appCursor = nullptr;
+    }
+    bool show = kind != Cursor::Hidden;
+    if (show != cursorShown) {
+      if (show) SDL_ShowCursor();
+      else SDL_HideCursor();
+      cursorShown = show;
+    }
   }
 
   // ---- world ---------------------------------------------------------------------
@@ -517,7 +585,7 @@ class Cabin {
     SDL_GetWindowSizeInPixels(win, &w, &h);
     modes.tick(dt);
     bool walk = modes.mode() == Mode::Walk;
-    bool grab = walk && captured && SDL_GetKeyboardFocus() == win;
+    bool grab = ((walk && captured) || (modes.appHasInput() && wl.pointerLocked())) && SDL_GetKeyboardFocus() == win;
     if (SDL_GetWindowRelativeMouseMode(win) != grab) SDL_SetWindowRelativeMouseMode(win, grab);
     if (SDL_GetWindowKeyboardGrab(win) == walk) SDL_SetWindowKeyboardGrab(win, !walk);  // host shortcuts go to us
     if (walk) {
@@ -530,7 +598,9 @@ class Cabin {
       look = pick(body.pos, body.forward());
     }
     body.pos.y = mix(body.pos.y, 1.65f + floorAt(body.pos.x, body.pos.z), std::min(1.f, dt * 10));
+    hostKeys.poll();
     syncFocus();
+    syncCursor();
     if (modes.mode() == Mode::Full && !modes.settled()) pointer(mx, my);
     if (now() >= nextSample) {
       nextSample = now() + 1;
@@ -702,7 +772,7 @@ class Cabin {
         bool hot = modes.mode() == Mode::Walk && look.kind == Hit::Case && look.i == i;
         if (hot) p.x += .07f;
         r.box(p, {.03f, .21f, .15f}, c * .6f);
-        r.quad(r.caseCover(apps[i].name, c, "").id, p + V3{.016f, 0, 0}, {0, 0, -.073f}, {0, .103f, 0}, hot ? 1.15f : .85f);
+        r.quad(r.caseCover(apps[i].name, c, "", iconOf[size_t(i)]).id, p + V3{.016f, 0, 0}, {0, 0, -.073f}, {0, .103f, 0}, hot ? 1.15f : .85f);
       }
     }
   }
@@ -715,7 +785,7 @@ class Cabin {
       r.box({p.x, .097f, p.z}, {.25f, .008f, .34f}, {.13f, .10f, .08f});
       if (s) {  // an open case: cover and disc tray
         r.box({p.x, .112f, p.z}, {.23f, .022f, .31f}, hashColor(s->name) * .6f);
-        r.quad(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1)).id, {p.x, .124f, p.z}, {.112f, 0, 0}, {0, 0, -.152f}, s->window ? 1 : .45f);
+        r.quad(r.caseCover(s->name, hashColor(s->name), std::to_string(i + 1), s->icon).id, {p.x, .124f, p.z}, {.112f, 0, 0}, {0, 0, -.152f}, s->window ? 1 : .45f);
       } else {
         auto t = r.text(std::to_string(i + 1), 64);
         glEnable(GL_BLEND);
@@ -777,6 +847,45 @@ class Cabin {
   std::vector<std::string> shots;
   double resumeAt = 0, waitStart = -1;
 
+  // bench SECONDS: CPU and GPU time per frame, and the app's own frame rate.
+  struct Bench {
+    double until = 0, start = 0;
+    uint64_t commits = 0;
+    GLuint query = 0;
+    bool open = false;
+    std::vector<double> cpu, gpu;
+  } bench;
+  void benchBegin() {
+    if (!bench.until) return;
+    if (!bench.query) glGenQueries(1, &bench.query);
+    bench.start = now();
+    glBeginQuery(GL_TIME_ELAPSED_EXT, bench.query);
+    bench.open = true;
+  }
+  void benchEnd() {
+    if (!bench.open) return;
+    bench.open = false;
+    glEndQuery(GL_TIME_ELAPSED_EXT);
+    bench.cpu.push_back((now() - bench.start) * 1000);
+    GLuint ns = 0;
+    glGetQueryObjectuiv(bench.query, GL_QUERY_RESULT, &ns);  // stalls, but after the CPU time was taken
+    bench.gpu.push_back(ns / 1e6);
+    if (now() < bench.until) return;
+    auto show = [](const char* n, std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      std::printf(" %s median %.2f ms, p99 %.2f ms;", n, v[v.size() / 2], v[v.size() * 99 / 100]);
+    };
+    WindowInfo i;
+    wl.info(table.activeWindow(), &i);
+    std::printf("bench %dx%d, TV %dx%d, %s:", w, h, opt.tvW, opt.tvH, state().substr(0, 10).c_str());
+    show("cpu", bench.cpu);
+    show("gpu", bench.gpu);
+    std::printf(" %zu frames, app drew %llu\n", bench.cpu.size(), static_cast<unsigned long long>(i.commits - bench.commits));
+    std::fflush(stdout);
+    bench.cpu.clear(), bench.gpu.clear();
+    bench.until = 0;
+  }
+
   void tap(SDL_Scancode sc) { key(sc, true); key(sc, false); }
   static SDL_Scancode named(const std::string& n) {
     if (n == "ctrl") return SDL_SCANCODE_LCTRL;
@@ -793,7 +902,7 @@ class Cabin {
     wl.info(table.activeWindow(), &i);
     std::ostringstream o;
     o << "mode=" << m[int(modes.mode())] << " active=" << table.active + 1 << " slots=" << used << " windows=" << wins << " waiting=" << table.waiting.size()
-      << " dmabuf=" << i.dmabuf << " title=" << i.title;
+      << " dmabuf=" << i.dmabuf << " x11=" << i.x11 << " locked=" << wl.pointerLocked() << " title=" << i.title;
     return o.str();
   }
   void runScript() {
@@ -842,6 +951,10 @@ class Cabin {
         float x, y;
         arg >> x >> y;
         pointer(x * float(w), y * float(h));
+      } else if (cmd == "rel") {
+        float x, y;
+        arg >> x >> y;
+        wl.pointerRelative(x, y, ms());
       } else if (cmd == "click") {
         button(1, true);
         button(1, false);
@@ -852,6 +965,16 @@ class Cabin {
       } else if (cmd == "state") {
         std::printf("%s\n", state().c_str());
         std::fflush(stdout);
+      } else if (cmd == "close") {
+        if (table.active >= 0) closeSlot(table.active);
+      } else if (cmd == "sh") {
+        if (std::system(rest.c_str())) fail("command failed: " + rest);
+      } else if (cmd == "bench") {
+        WindowInfo i;
+        wl.info(table.activeWindow(), &i);
+        bench.commits = i.commits;
+        bench.until = now() + std::stod(rest);
+        resumeAt = bench.until + .2;
       } else if (cmd == "quit") {
         quit = true;
       } else {
@@ -883,6 +1006,5 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  static Cabin c;
-  return c.run(o);
+  return std::make_unique<Cabin>()->run(o);
 }

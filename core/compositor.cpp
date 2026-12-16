@@ -13,13 +13,18 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <new>
 #include <set>
 #include <vector>
 
 #include "linux-dmabuf-v1-server.h"
+#include "pointer-constraints-unstable-v1-server.h"
+#include "relative-pointer-unstable-v1-server.h"
 #include "viewporter-server.h"
 #include "xdg-decoration-unstable-v1-server.h"
 #include "xdg-shell-server.h"
+#include "xwayland-shell-v1-server.h"
+#include "xwm.h"
 
 #ifndef EGL_DRM_RENDER_NODE_FILE_EXT
 #define EGL_DRM_RENDER_NODE_FILE_EXT 0x3377
@@ -157,6 +162,12 @@ struct Surface {
   wl_resource* vpRes = nullptr;
   XdgSurface* xdg = nullptr;
 
+  // Xwayland names the X11 window behind a surface by a serial, set on commit
+  wl_resource* xwlRes = nullptr;
+  uint64_t xSerial = 0, xPendSerial = 0;
+
+  std::vector<uint32_t> cursorPx;  // premultiplied copy of small surfaces, for use as a cursor
+
   Surface() { wl_list_init(&frames); }
   int width() const { return vp.dw > 0 ? vp.dw : vp.sw > 0 ? int(vp.sw) : texW / scale; }
   int height() const { return vp.dh > 0 ? vp.dh : vp.sh > 0 ? int(vp.sh) : texH / scale; }
@@ -189,6 +200,11 @@ struct XdgSurface {
   bool fullscreen = false;
   uint64_t commits = 0;
 
+  uint32_t xwin = 0;  // X11 window; then res, top and popup stay null
+  bool xMenu = false;  // override-redirect: placed by the app, never focused
+
+  bool isTop() const { return top || (xwin && !xMenu); }
+
   wl_resource* popup = nullptr;
   Positioner pos;
   Rect popupRect;  // relative to parent geometry
@@ -201,8 +217,22 @@ struct XdgSurface {
 };
 
 struct DataSource {
-  wl_resource* res;
+  wl_resource* res = nullptr;  // null: the X11 clipboard
   std::vector<std::string> mimes;
+};
+
+struct RelPointer {
+  Compositor* owner;
+  wl_resource* res;
+  wl_resource* pointer;  // the wl_pointer it extends; null once that is gone
+};
+
+struct Constraint {
+  Compositor* owner;
+  wl_resource* res;
+  Surface* s;
+  bool lock, persistent;
+  bool dead = false;  // a oneshot constraint that has ended
 };
 
 struct WindowTarget {
@@ -289,9 +319,28 @@ struct Compositor::Impl {
   xkb_context* xkbCtx = nullptr;
   xkb_keymap* keymap = nullptr;
   xkb_state* xkb = nullptr;
+  std::string keymapText;  // the host's, if known
   int keymapFd = -1;
   size_t keymapSize = 0;
   DataSource* selection = nullptr;
+  DataSource xSelection;
+
+  Xwm xwm;
+  bool xOk = false;
+  wl_client* xclient = nullptr;
+  wl_global* xshell = nullptr;
+  std::map<uint64_t, Surface*> xSurfaces;   // waiting for their X11 window
+  std::map<uint64_t, uint32_t> xSerials;    // waiting for their surface
+
+  std::vector<Constraint*> constraints;
+  Constraint* active = nullptr;
+  std::vector<RelPointer*> relPointers;
+  bool hintSet = false;
+  double hintX = 0, hintY = 0;
+  Surface* preferred = nullptr;  // clicked window of a multi-window app
+
+  Surface* cursorSurface = nullptr;
+  Cursor cursor;
 
   uint32_t serial() { return wl_display_next_serial(dpy); }
   static Impl* of(Compositor* c) { return c->p.get(); }
@@ -323,15 +372,18 @@ struct Compositor::Impl {
   // gx, gy: where this surface's window geometry origin lands on the TV.
   void placeXdg(XdgSurface* x, int gx, int gy, std::vector<Placed>& out) {
     if (!x->mapped || !x->surface) return;
+    if (auto* w = x->xwin ? xwm.find(x->xwin) : nullptr) gx = w->x, gy = w->y;  // X11 positions are absolute
     Rect g = x->geometry();
     placeTree(x->surface, gx - g.x, gy - g.y, out);
     for (auto* c : xdgs)
       if (c->parent == x && c->popup) placeXdg(c, gx + c->popupRect.x, gy + c->popupRect.y, out);
     for (auto* c : xdgs)
-      if (c->parent == x && c->top) {
+      if (c->parent == x && c->isTop()) {
         Rect cg = c->geometry();
         placeXdg(c, (W - cg.w) / 2, (H - cg.h) / 2, out);
       }
+    for (auto* c : xdgs)
+      if (c->parent == x && c->xMenu) placeXdg(c, 0, 0, out);
   }
   std::vector<Placed> layout(WindowId id) {
     std::vector<Placed> out;
@@ -415,6 +467,12 @@ struct Compositor::Impl {
         glTexSubImage2D(GL_TEXTURE_2D, 0, d.x, d.y, d.w, d.h, GL_BGRA_EXT, GL_UNSIGNED_BYTE,
                         px + size_t(d.y) * stride + size_t(d.x) * 4);
     }
+    s->cursorPx.clear();
+    if (!s->xdg && !s->parent && w <= 256 && h <= 256)
+      for (int y = 0; y < h; ++y) {
+        auto* row = reinterpret_cast<const uint32_t*>(px + size_t(y) * size_t(stride));
+        s->cursorPx.insert(s->cursorPx.end(), row, row + w);
+      }
     wl_shm_buffer_end_access(b);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
     s->texW = w;
@@ -469,9 +527,30 @@ struct Compositor::Impl {
       }
     }
     dirty(s);
+    if (s == cursorSurface) updateCursor();
+  }
+
+  void updateCursor() {
+    Surface* s = cursorSurface;
+    if (!s || s->cursorPx.empty()) return;  // keep the previous one until there is an image
+    cursor.kind = Cursor::Image;
+    cursor.w = s->texW, cursor.h = s->texH;
+    cursor.argb = s->cursorPx;
+    ++cursor.serial;
+  }
+  void setCursor(Cursor::Kind k) {
+    if (cursor.kind == k && k != Cursor::Image) return;
+    cursor.kind = k;
+    ++cursor.serial;
   }
 
   void commit(Surface* s) {
+    if (s->xPendSerial) {
+      s->xSerial = s->xPendSerial;
+      s->xPendSerial = 0;
+      xSurfaces[s->xSerial] = s;
+      associate(s->xSerial);
+    }
     if (s->parent && s->effectiveSync()) {
       merge(s->pending, s->cached);
       s->hasCached = true;
@@ -493,21 +572,18 @@ struct Compositor::Impl {
       x->hasGeom = true;
       x->geomPending = false;
     }
-    if (!x->top && !x->popup) return;
+    if (!x->top && !x->popup && !x->xwin) return;
     ++x->commits;
     bool content = x->surface->hasContent;
-    if (!x->configured && !content) {
+    if (!x->configured && !content && !x->xwin) {
       configure(x);
       return;
     }
     if (content && !x->mapped) {
       x->mapped = true;
       dirty(x->surface);
-      if (x->top && !x->parent && ev.mapped) {
-        pid_t pid = 0;
-        wl_client_get_credentials(wl_resource_get_client(x->res), &pid, nullptr, nullptr);
-        ev.mapped(x->id, pid);
-      }
+      if (x->isTop()) preferred = nullptr;  // a new window or dialog takes the keyboard
+      announceWindow(x);
       refocus();
     } else if (!content && x->mapped) {
       unmap(x);
@@ -515,12 +591,96 @@ struct Compositor::Impl {
     }
   }
 
+  void announceWindow(XdgSurface* x) {
+    if (!x->isTop() || x->parent || !x->mapped || !ev.mapped) return;
+    pid_t pid = 0;
+    if (x->xwin) {
+      if (auto* w = xwm.find(x->xwin)) pid = w->pid;
+    } else {
+      wl_client_get_credentials(wl_resource_get_client(x->res), &pid, nullptr, nullptr);
+    }
+    targets[x->id].dirty = true;
+    ev.mapped(x->id, pid);
+  }
+
+  // ---- X11 windows --------------------------------------------------------
+  XdgSurface* byXwin(uint32_t w) const {
+    if (w) for (auto* x : xdgs) if (x->xwin == w) return x;
+    return nullptr;
+  }
+
+  void associate(uint64_t serial) {
+    auto s = xSurfaces.find(serial);
+    auto w = xSerials.find(serial);
+    if (s == xSurfaces.end() || w == xSerials.end()) return;
+    Surface* surf = s->second;
+    uint32_t win = w->second;
+    xSurfaces.erase(s);
+    xSerials.erase(w);
+    const XWin* xw = xwm.find(win);
+    if (!xw || surf->xdg) return;
+    if (auto* old = byXwin(win)) destroyX(old);
+    auto* x = new XdgSurface;
+    x->owner = self;
+    x->surface = surf;
+    x->xwin = win;
+    x->xMenu = xw->overrideRedirect;
+    x->parent = xParent(*xw);
+    // A menu with no owner would be invisible; big ones are splash screens or old games.
+    if (x->xMenu && !x->parent && xw->w >= 200 && xw->h >= 150) x->xMenu = false;
+    x->id = nextId++;
+    surf->xdg = x;
+    surf->cursorPx.clear();
+    xdgs.push_back(x);
+    if (surf->hasContent) commitXdg(x);
+  }
+  XdgSurface* xParent(const XWin& w) {
+    if (auto* t = byXwin(w.transientFor)) return w.overrideRedirect ? root(t) : t;
+    if (!w.overrideRedirect) return nullptr;
+    // Menus rarely say whose they are: the focused window, else the app's newest.
+    auto* f = byId(focusWin);
+    if (f && f->xwin && xwm.sameClient(f->xwin, w.win)) return f;
+    for (auto it = xdgs.rbegin(); it != xdgs.rend(); ++it)
+      if ((*it)->xwin && !(*it)->xMenu && (*it)->mapped && xwm.sameClient((*it)->xwin, w.win)) return root(*it);
+    return f && f->xwin ? f : nullptr;
+  }
+  // Windows outlive their parent as windows in their own right.
+  void orphan(XdgSurface* x) {
+    auto all = xdgs;
+    for (auto* c : all)
+      if (c->parent == x) {
+        c->parent = c->isTop() ? x->parent : nullptr;
+        if (c->popup) unmap(c);
+        else if (!c->parent) announceWindow(c);
+      }
+  }
+  void destroyX(XdgSurface* x) {
+    unmap(x);
+    orphan(x);
+    dropTarget(x->id);
+    if (x->surface) x->surface->xdg = nullptr;
+    drop(xdgs, x);
+    delete x;
+  }
+  void xChanged(uint32_t win) {
+    auto* x = byXwin(win);
+    if (x && x->surface) dirty(x->surface);
+  }
+  void xStopped() {
+    xclient = nullptr;
+    xSurfaces.clear();
+    xSerials.clear();
+    for (auto all = xdgs; auto* x : all) if (x->xwin && std::find(xdgs.begin(), xdgs.end(), x) != xdgs.end()) destroyX(x);
+    if (selection == &xSelection) setSelection(nullptr);
+  }
+
   void unmap(XdgSurface* x) {
     if (!x->mapped) return;
     if (auto* r = root(x)) targets[r->id].dirty = true;
     x->mapped = false;
     if (x->surface && ptrFocus && xdgOf(ptrFocus) == x) setPointerFocus(nullptr, 0, 0);
-    if (x->top && !x->parent) {
+    if (preferred && preferred == x->surface) preferred = nullptr;
+    if (x->isTop() && !x->parent) {
       WindowId id = x->id;
       dropTarget(id);
       if (focusWin == id) focusWin = 0;
@@ -607,10 +767,12 @@ struct Compositor::Impl {
     Surface* want = nullptr;
     if (focusWin) {
       if (auto* g = topGrab()) want = g->surface;
+      if (!want && preferred && preferred->xdg && preferred->xdg->mapped && root(preferred->xdg)->id == focusWin) want = preferred;
       for (auto it = xdgs.rbegin(); it != xdgs.rend() && !want; ++it)
-        if ((*it)->top && (*it)->mapped && root(*it)->id == focusWin) want = (*it)->surface;
+        if ((*it)->isTop() && (*it)->mapped && root(*it)->id == focusWin) want = (*it)->surface;
     }
     setKeyboardFocus(want);
+    xwm.focus(want && want->xdg ? want->xdg->xwin : 0);
   }
   void sendMods(wl_resource* k) {
     wl_keyboard_send_modifiers(k, serial(), xkb_state_serialize_mods(xkb, XKB_STATE_MODS_DEPRESSED),
@@ -646,14 +808,44 @@ struct Compositor::Impl {
         wl_pointer_send_leave(r, serial(), ptrFocus->res);
         pframe(r);
       });
+    if (!s || !ptrFocus || wl_resource_get_client(s->res) != wl_resource_get_client(ptrFocus->res)) {
+      cursorSurface = nullptr;  // the next app picks its own
+      setCursor(Cursor::Default);
+    }
     ptrFocus = s;
     if (s)
       each(pointers, s, [&](wl_resource* r) {
         wl_pointer_send_enter(r, serial(), s->res, wl_fixed_from_double(ptrX - ox), wl_fixed_from_double(ptrY - oy));
         pframe(r);
       });
+    updateConstraint();
+  }
+
+  // Games lock the pointer (mouse look) or confine it (strategy games). Either
+  // holds only while the pointer is on their surface, so leaving the TV ends it.
+  void updateConstraint() {
+    Constraint* want = nullptr;
+    if (ptrFocus && kbFocus)
+      for (auto* k : constraints) if (k->s == ptrFocus && !k->dead) want = k;
+    if (want == active) return;
+    if (auto* old = active) {
+      active = nullptr;
+      old->dead = !old->persistent;
+      if (old->lock) zwp_locked_pointer_v1_send_unlocked(old->res);
+      else zwp_confined_pointer_v1_send_unconfined(old->res);
+    }
+    active = want;
+    if (!want) return;
+    hintSet = false;
+    if (want->lock) zwp_locked_pointer_v1_send_locked(want->res);
+    else zwp_confined_pointer_v1_send_confined(want->res);
   }
   void motion(double x, double y, uint32_t ms) {
+    if (active && active->lock) return;
+    if (active) {
+      x = std::clamp(x, focusOffX, focusOffX + std::max(0, active->s->width() - 1));
+      y = std::clamp(y, focusOffY, focusOffY + std::max(0, active->s->height() - 1));
+    }
     ptrX = x;
     ptrY = y;
     if (buttons.empty()) {  // a held button keeps the surface it was pressed on
@@ -680,6 +872,7 @@ struct Compositor::Impl {
   }
 
   void sendSelection(wl_resource* dev);
+  void setSelection(DataSource* n);
 
   // ---- setup --------------------------------------------------------------
   bool initGl(std::string* err);
@@ -714,6 +907,14 @@ struct Compositor::Impl {
   static const struct wp_viewport_interface viewportImpl;
   static const struct zxdg_decoration_manager_v1_interface decoManagerImpl;
   static const struct zxdg_toplevel_decoration_v1_interface decoImpl;
+  static const struct xwayland_shell_v1_interface xshellImpl;
+  static const struct xwayland_surface_v1_interface xsurfaceImpl;
+  static const struct zwp_pointer_constraints_v1_interface constraintsImpl;
+  static const struct zwp_locked_pointer_v1_interface lockedImpl;
+  static const struct zwp_confined_pointer_v1_interface confinedImpl;
+  static const struct zwp_relative_pointer_manager_v1_interface relManagerImpl;
+  static const struct zwp_relative_pointer_v1_interface relPointerImpl;
+  static void constrain(wl_client* c, wl_resource* r, uint32_t id, wl_resource* sr, uint32_t lifetime, bool lock);
 
   static void surfaceGone(wl_resource* r);
   static void xdgSurfaceGone(wl_resource* r);
@@ -786,6 +987,12 @@ const struct wl_surface_interface I::surfaceImpl = {
 void I::surfaceGone(wl_resource* r) {
   auto* s = ud<Surface>(r);
   I* p = of(s->owner);
+  if (p->preferred == s) p->preferred = nullptr;
+  if (p->cursorSurface == s) p->cursorSurface = nullptr, p->setCursor(Cursor::Hidden);
+  if (p->active && p->active->s == s) p->active = nullptr;
+  for (auto* k : p->constraints) if (k->s == s) k->s = nullptr, k->dead = true;
+  if (s->xSerial) p->xSurfaces.erase(s->xSerial);
+  if (s->xwlRes) wl_resource_set_user_data(s->xwlRes, nullptr);
   if (p->kbFocus == s) p->kbFocus = nullptr;
   if (p->ptrFocus == s) {
     p->ptrFocus = nullptr;
@@ -796,6 +1003,7 @@ void I::surfaceGone(wl_resource* r) {
     p->unmap(x);
     x->surface = nullptr;
     s->xdg = nullptr;
+    if (x->xwin) p->destroyX(x);
   }
   unparent(s);
   for (auto* c : s->stack) if (c) c->parent = nullptr;
@@ -957,11 +1165,7 @@ static void roleGone(wl_resource* r) {
   if (!x) return;
   I* p = I::of(x->owner);
   p->unmap(x);
-  for (auto* c : p->xdgs)
-    if (c->parent == x) {
-      if (c->popup) { p->unmap(c); c->parent = nullptr; }
-      else c->parent = x->parent;
-    }
+  p->orphan(x);
   if (x->id) p->dropTarget(x->id);
   x->top = x->popup = nullptr;
   x->parent = nullptr;
@@ -1040,7 +1244,15 @@ const struct xdg_wm_base_interface I::wmImpl = {
 
 // ---- seat -----------------------------------------------------------------------
 const struct wl_pointer_interface I::pointerImpl = {
-    .set_cursor = [](wl_client*, wl_resource*, uint32_t, wl_resource*, int, int) {},  // host cursor is used
+    .set_cursor =
+        [](wl_client* c, wl_resource* r, uint32_t, wl_resource* sr, int hx, int hy) {
+          I* p = I::of(OWNER(r));
+          if (!p->ptrFocus || wl_resource_get_client(p->ptrFocus->res) != c) return;
+          p->cursorSurface = sr ? ud<Surface>(sr) : nullptr;
+          p->cursor.hotX = hx, p->cursor.hotY = hy;
+          if (sr) p->updateCursor();
+          else p->setCursor(Cursor::Hidden);
+        },
     .release = destroyReq,
 };
 const struct wl_keyboard_interface I::keyboardImpl = {.release = destroyReq};
@@ -1052,7 +1264,11 @@ const struct wl_seat_interface I::seatImpl = {
           wl_resource* res = make(c, &wl_pointer_interface, wl_resource_get_version(r), id);
           if (!res) return;
           Compositor* o = OWNER(r);
-          wl_resource_set_implementation(res, &pointerImpl, o, [](wl_resource* x) { drop(I::of(OWNER(x))->pointers, x); });
+          wl_resource_set_implementation(res, &pointerImpl, o, [](wl_resource* x) {
+            I* q = I::of(OWNER(x));
+            drop(q->pointers, x);
+            for (auto* rp : q->relPointers) if (rp->pointer == x) rp->pointer = nullptr;
+          });
           I::of(o)->pointers.push_back(res);
         },
     .get_keyboard =
@@ -1088,6 +1304,7 @@ const struct wl_data_offer_interface I::dataOfferImpl = {
     .receive =
         [](wl_client*, wl_resource* r, const char* m, int fd) {
           I* p = I::of(OWNER(r));
+          if (p->selection == &p->xSelection) { p->xwm.requestClipboard(m, fd); return; }
           if (p->selection) wl_data_source_send_send(p->selection->res, m, fd);
           ::close(fd);
         },
@@ -1107,6 +1324,11 @@ void I::sendSelection(wl_resource* dev) {
 static void announce(I* p) {
   p->each(p->dataDevices, p->kbFocus, [&](wl_resource* d) { p->sendSelection(d); });
 }
+void I::setSelection(DataSource* n) {
+  if (selection && selection != n && selection->res) wl_data_source_send_cancelled(selection->res);
+  selection = n;
+  announce(this);
+}
 const struct wl_data_device_interface I::dataDeviceImpl = {
     .start_drag =
         [](wl_client*, wl_resource*, wl_resource* src, wl_resource*, wl_resource*, uint32_t) {
@@ -1117,9 +1339,8 @@ const struct wl_data_device_interface I::dataDeviceImpl = {
           I* p = I::of(OWNER(r));
           if (!p->kbFocus || wl_resource_get_client(p->kbFocus->res) != c) return;  // only the focused app
           auto* n = src ? ud<DataSource>(src) : nullptr;
-          if (p->selection && p->selection != n) wl_data_source_send_cancelled(p->selection->res);
-          p->selection = n;
-          announce(p);
+          p->setSelection(n);
+          p->xwm.offerClipboard(n ? n->mimes : std::vector<std::string>{});
         },
     .release = destroyReq,
 };
@@ -1136,7 +1357,11 @@ const struct wl_data_device_manager_interface I::ddmImpl = {
           wl_resource_set_implementation(res, &dataSourceImpl, static_cast<DataSource*>(s), [](wl_resource* x) {
             auto* q = static_cast<OwnedSource*>(ud<DataSource>(x));
             I* p = I::of(q->owner);
-            if (p->selection == q) { p->selection = nullptr; announce(p); }
+            if (p->selection == q) {
+              p->selection = nullptr;
+              announce(p);
+              p->xwm.offerClipboard({});
+            }
             delete q;
           });
         },
@@ -1300,6 +1525,80 @@ const struct zxdg_decoration_manager_v1_interface I::decoManagerImpl = {
         },
 };
 
+// ---- Xwayland surfaces -------------------------------------------------------------------
+const struct xwayland_surface_v1_interface I::xsurfaceImpl = {
+    .set_serial = [](wl_client*, wl_resource* r, uint32_t lo, uint32_t hi) { if (auto* s = ud<Surface>(r)) s->xPendSerial = uint64_t(hi) << 32 | lo; },
+    .destroy = destroyReq,
+};
+const struct xwayland_shell_v1_interface I::xshellImpl = {
+    .destroy = destroyReq,
+    .get_xwayland_surface =
+        [](wl_client* c, wl_resource* r, uint32_t id, wl_resource* sr) {
+          auto* s = ud<Surface>(sr);
+          if (s->xwlRes || s->xdg || s->subRes) { wl_resource_post_error(r, XWAYLAND_SHELL_V1_ERROR_ROLE, "surface already has a role"); return; }
+          if (!(s->xwlRes = make(c, &xwayland_surface_v1_interface, wl_resource_get_version(r), id))) return;
+          wl_resource_set_implementation(s->xwlRes, &xsurfaceImpl, s, [](wl_resource* x) { if (auto* q = ud<Surface>(x)) q->xwlRes = nullptr; });
+        },
+};
+
+// ---- pointer lock and raw motion -----------------------------------------------------------
+const struct zwp_locked_pointer_v1_interface I::lockedImpl = {
+    .destroy = destroyReq,
+    .set_cursor_position_hint =
+        [](wl_client*, wl_resource* r, wl_fixed_t x, wl_fixed_t y) {
+          auto* k = ud<Constraint>(r);
+          I* p = I::of(k->owner);
+          if (p->active != k) return;
+          p->hintSet = true;
+          p->hintX = p->focusOffX + wl_fixed_to_double(x);
+          p->hintY = p->focusOffY + wl_fixed_to_double(y);
+        },
+    .set_region = [](wl_client*, wl_resource*, wl_resource*) {},
+};
+const struct zwp_confined_pointer_v1_interface I::confinedImpl = {
+    .destroy = destroyReq,
+    .set_region = [](wl_client*, wl_resource*, wl_resource*) {},  // the whole surface is close enough
+};
+void I::constrain(wl_client* c, wl_resource* r, uint32_t id, wl_resource* sr, uint32_t lifetime, bool lock) {
+  I* p = of(OWNER(r));
+  auto* s = ud<Surface>(sr);
+  for (auto* k : p->constraints)
+    if (k->s == s) { wl_resource_post_error(r, ZWP_POINTER_CONSTRAINTS_V1_ERROR_ALREADY_CONSTRAINED, "surface already constrained"); return; }
+  wl_resource* res = make(c, lock ? &zwp_locked_pointer_v1_interface : &zwp_confined_pointer_v1_interface, wl_resource_get_version(r), id);
+  if (!res) return;
+  auto* k = new Constraint{OWNER(r), res, s, lock, lifetime == ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT};
+  p->constraints.push_back(k);
+  wl_resource_set_implementation(res, lock ? static_cast<const void*>(&lockedImpl) : &confinedImpl, k, [](wl_resource* x) {
+    auto* q = ud<Constraint>(x);
+    I* o = I::of(q->owner);
+    if (o->active == q) o->active = nullptr;
+    drop(o->constraints, q);
+    delete q;
+  });
+  p->updateConstraint();
+}
+const struct zwp_pointer_constraints_v1_interface I::constraintsImpl = {
+    .destroy = destroyReq,
+    .lock_pointer = [](wl_client* c, wl_resource* r, uint32_t id, wl_resource* s, wl_resource*, wl_resource*, uint32_t l) { constrain(c, r, id, s, l, true); },
+    .confine_pointer = [](wl_client* c, wl_resource* r, uint32_t id, wl_resource* s, wl_resource*, wl_resource*, uint32_t l) { constrain(c, r, id, s, l, false); },
+};
+const struct zwp_relative_pointer_v1_interface I::relPointerImpl = {.destroy = destroyReq};
+const struct zwp_relative_pointer_manager_v1_interface I::relManagerImpl = {
+    .destroy = destroyReq,
+    .get_relative_pointer =
+        [](wl_client* c, wl_resource* r, uint32_t id, wl_resource* ptr) {
+          wl_resource* res = make(c, &zwp_relative_pointer_v1_interface, wl_resource_get_version(r), id);
+          if (!res) return;
+          auto* rp = new RelPointer{OWNER(r), res, ptr};
+          I::of(rp->owner)->relPointers.push_back(rp);
+          wl_resource_set_implementation(res, &relPointerImpl, rp, [](wl_resource* x) {
+            auto* q = ud<RelPointer>(x);
+            drop(I::of(q->owner)->relPointers, q);
+            delete q;
+          });
+        },
+};
+
 // ---- setup -------------------------------------------------------------------------------
 bool I::initGl(std::string* err) {
   egl = eglGetCurrentDisplay();
@@ -1346,7 +1645,8 @@ bool I::initGl(std::string* err) {
 
 bool I::initKeymap(std::string* err) {
   xkbCtx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-  keymap = xkbCtx ? xkb_keymap_new_from_names(xkbCtx, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS) : nullptr;  // honours XKB_DEFAULT_*
+  if (xkbCtx && !keymapText.empty()) keymap = xkb_keymap_new_from_string(xkbCtx, keymapText.c_str(), XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+  if (xkbCtx && !keymap) keymap = xkb_keymap_new_from_names(xkbCtx, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);  // honours XKB_DEFAULT_*
   if (!keymap) { *err = "cannot build the keymap (check XKB_DEFAULT_LAYOUT)"; return false; }
   xkb = xkb_state_new(keymap);
   char* str = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
@@ -1372,6 +1672,13 @@ void I::globals() {
   add(&wl_data_device_manager_interface, 3, bindSimple<&wl_data_device_manager_interface, &ddmImpl>);
   add(&wp_viewporter_interface, 1, bindSimple<&wp_viewporter_interface, &viewporterImpl>);
   add(&zxdg_decoration_manager_v1_interface, 1, bindSimple<&zxdg_decoration_manager_v1_interface, &decoManagerImpl>);
+  add(&zwp_pointer_constraints_v1_interface, 1, bindSimple<&zwp_pointer_constraints_v1_interface, &constraintsImpl>);
+  add(&zwp_relative_pointer_manager_v1_interface, 1, bindSimple<&zwp_relative_pointer_manager_v1_interface, &relManagerImpl>);
+  xshell = wl_global_create(dpy, &xwayland_shell_v1_interface, 1, self, bindSimple<&xwayland_shell_v1_interface, &xshellImpl>);
+  wl_display_set_global_filter(dpy, [](const wl_client* c, const wl_global* g, void* d) {
+    auto* p = static_cast<I*>(d);
+    return g != p->xshell || c == p->xclient;  // only Xwayland may claim X11 windows
+  }, this);
   if (dmabufOk)  // version 4 clients read formats from feedback objects
     add(&zwp_linux_dmabuf_v1_interface, 4, [](wl_client* c, void* d, uint32_t v, uint32_t id) {
       wl_resource* r = make(c, &zwp_linux_dmabuf_v1_interface, v, id);
@@ -1410,6 +1717,8 @@ Compositor::~Compositor() {
   p->ev = {};
   if (p->dpy) {
     wl_display_destroy_clients(p->dpy);
+    p->xwm.~Xwm();  // holds event sources, so it goes before the display
+    new (&p->xwm) Xwm;
     wl_display_destroy(p->dpy);
   }
   while (!p->targets.empty()) p->dropTarget(p->targets.begin()->first);
@@ -1422,7 +1731,8 @@ Compositor::~Compositor() {
   if (p->formatFd >= 0) ::close(p->formatFd);
 }
 
-bool Compositor::init(int w, int h, int refresh, CompositorEvents ev, std::string* err) {
+bool Compositor::init(int w, int h, int refresh, const std::string& keymap, CompositorEvents ev, std::string* err) {
+  p->keymapText = keymap;
   p->W = w;
   p->H = h;
   p->refresh = refresh;
@@ -1435,13 +1745,62 @@ bool Compositor::init(int w, int h, int refresh, CompositorEvents ev, std::strin
   p->socket = sock;
   wl_display_init_shm(p->dpy);  // ARGB8888 and XRGB8888
   p->globals();
+
+  I* i = p.get();
+  XwmEvents x;
+  x.started = [i](wl_client* c) { i->xclient = c; };
+  x.stopped = [i] { i->xStopped(); };
+  x.associate = [i](uint32_t win, uint64_t serial) { i->xSerials[serial] = win; i->associate(serial); };
+  x.unmapped = [i](uint32_t win) {
+    std::erase_if(i->xSerials, [&](auto& e) { return e.second == win; });
+    if (auto* v = i->byXwin(win)) i->destroyX(v);
+  };
+  x.changed = [i](uint32_t win) { i->xChanged(win); };
+  // Same rule as for Wayland apps: only the focused app may copy or paste.
+  x.clipboard = [i](std::vector<std::string> mimes) {
+    bool ours = i->selection == &i->xSelection;
+    if (!ours && !(i->kbFocus && i->kbFocus->xdg && i->kbFocus->xdg->xwin)) return;
+    i->xSelection.mimes = std::move(mimes);
+    i->setSelection(i->xSelection.mimes.empty() ? nullptr : &i->xSelection);
+  };
+  x.sendClipboard = [i](const std::string& mime, int fd) {
+    bool ok = i->selection && i->selection->res && i->kbFocus && i->kbFocus->xdg && i->kbFocus->xdg->xwin;
+    if (ok) wl_data_source_send_send(i->selection->res, mime.c_str(), fd);
+    ::close(fd);
+    return ok;
+  };
+  std::string xerr;
+  if (p->xwm.init(p->dpy, w, h, std::move(x), &xerr)) p->xOk = true;
+  else std::fprintf(stderr, "cabin: X11 apps disabled: %s\n", xerr.c_str());
   return true;
 }
 
 const std::string& Compositor::socketName() const { return p->socket; }
+std::string Compositor::x11Display() const { return p->xOk ? p->xwm.display() : ""; }
+const std::string& Compositor::x11Auth() const { return p->xwm.authFile(); }
+const Cursor& Compositor::cursor() const { return p->cursor; }
+bool Compositor::pointerLocked() const { return p->active && p->active->lock; }
+bool Compositor::takeCursorHint(double* x, double* y) {
+  if (!p->hintSet) return false;
+  p->hintSet = false;
+  *x = p->hintX, *y = p->hintY;
+  return true;
+}
+void Compositor::pointerRelative(double dx, double dy, uint32_t ms) {
+  if (!p->ptrFocus) return;
+  wl_client* c = wl_resource_get_client(p->ptrFocus->res);
+  uint64_t us = uint64_t(ms) * 1000;
+  for (auto* rp : p->relPointers) {
+    if (!rp->pointer || wl_resource_get_client(rp->res) != c) continue;
+    wl_fixed_t x = wl_fixed_from_double(dx), y = wl_fixed_from_double(dy);
+    zwp_relative_pointer_v1_send_relative_motion(rp->res, uint32_t(us >> 32), uint32_t(us), x, y, x, y);
+    I::pframe(rp->pointer);
+  }
+}
 bool Compositor::dmabufSupported() const { return p->dmabufOk; }
 void Compositor::dispatch() {
   wl_event_loop_dispatch(wl_display_get_event_loop(p->dpy), 0);
+  if (p->xOk) p->xwm.poll();
   wl_display_flush_clients(p->dpy);
 }
 void Compositor::flush() { wl_display_flush_clients(p->dpy); }
@@ -1499,7 +1858,9 @@ unsigned Compositor::texture(WindowId id) {
 }
 
 void Compositor::frameDone(WindowId id, uint32_t ms) {
-  for (auto& d : p->layout(id)) {
+  auto list = p->layout(id);
+  if (p->cursorSurface && id == p->focusWin) list.push_back({p->cursorSurface, 0, 0});  // animated cursors
+  for (auto& d : list) {
     wl_resource *cb, *tmp;
     wl_resource_for_each_safe(cb, tmp, &d.s->frames) {
       wl_callback_send_done(cb, ms);
@@ -1513,12 +1874,15 @@ bool Compositor::info(WindowId id, WindowInfo* out) const {
   if (!x) return false;
   bool dma = false;
   for (auto& d : p->layout(id)) dma |= bool(d.s->dmabuf);
-  *out = {x->title, x->appId, dma, x->commits};
+  *out = {x->title, x->appId, dma, false, x->commits};
+  if (auto* w = x->xwin ? p->xwm.find(x->xwin) : nullptr) out->title = w->title, out->appId = w->cls, out->x11 = true;
   return true;
 }
 
 void Compositor::close(WindowId id) {
-  if (auto* x = p->byId(id); x && x->top) xdg_toplevel_send_close(x->top);
+  auto* x = p->byId(id);
+  if (x && x->top) xdg_toplevel_send_close(x->top);
+  else if (x && x->xwin) p->xwm.close(x->xwin);
 }
 
 void Compositor::focus(WindowId id) {
@@ -1535,12 +1899,12 @@ void Compositor::focus(WindowId id) {
   p->refocus();
 }
 
-void Compositor::setLocks(bool caps, bool num) {
+void Compositor::setLocks(bool caps, bool num, uint32_t layout) {
   auto bit = [&](const char* n, bool on) -> xkb_mod_mask_t {
     auto i = xkb_keymap_mod_get_index(p->keymap, n);
     return on && i != XKB_MOD_INVALID ? 1u << i : 0;
   };
-  xkb_state_update_mask(p->xkb, 0, 0, bit(XKB_MOD_NAME_CAPS, caps) | bit("Mod2", num), 0, 0, 0);
+  xkb_state_update_mask(p->xkb, 0, 0, bit(XKB_MOD_NAME_CAPS, caps) | bit("Mod2", num), 0, 0, layout);
   p->each(p->keyboards, p->kbFocus, [&](wl_resource* k) { p->sendMods(k); });
 }
 
@@ -1564,6 +1928,10 @@ void Compositor::pointerButton(uint32_t b, bool down, uint32_t ms) {
       }
     }
     if (!p->buttons.insert(b).second) return;
+    if (auto* under = p->ptrFocus ? I::xdgOf(p->ptrFocus) : nullptr; under && under->isTop() && p->preferred != under->surface) {
+      p->preferred = under->surface;  // click to focus among one app's windows
+      p->refocus();
+    }
   } else if (!p->buttons.erase(b)) {
     return;
   }

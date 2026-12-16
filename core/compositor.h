@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <sys/types.h>
+#include <vector>
 
 namespace cabin {
 
@@ -20,7 +21,15 @@ struct CompositorEvents {
 struct WindowInfo {
   std::string title, appId;
   bool dmabuf = false;  // last frame arrived zero-copy
+  bool x11 = false;
   uint64_t commits = 0;
+};
+
+struct Cursor {
+  enum Kind { Default, Hidden, Image } kind = Default;
+  uint32_t serial = 0;  // changes whenever the rest does
+  int w = 0, h = 0, hotX = 0, hotY = 0;
+  std::vector<uint32_t> argb;  // premultiplied
 };
 
 class Compositor {
@@ -31,8 +40,13 @@ class Compositor {
   Compositor& operator=(const Compositor&) = delete;
 
   // width/height: the virtual output, i.e. the TV's native resolution.
-  bool init(int width, int height, int refreshMilliHz, CompositorEvents ev, std::string* err);
+  // keymap: XKB text to give to clients; empty = build one from XKB_DEFAULT_*.
+  bool init(int width, int height, int refreshMilliHz, const std::string& keymap, CompositorEvents ev, std::string* err);
   const std::string& socketName() const;
+  // X11 apps: values for DISPLAY and XAUTHORITY. The display is "" if unavailable.
+  // Xwayland is started as a child on first use; the caller reaps it.
+  std::string x11Display() const;
+  const std::string& x11Auth() const;
   bool dmabufSupported() const;
 
   void dispatch();  // service clients; never blocks
@@ -47,9 +61,15 @@ class Compositor {
 
   // Keyboard focus; 0 releases all held keys and takes input away from clients.
   void focus(WindowId);
-  void setLocks(bool caps, bool num);
+  void setLocks(bool caps, bool num, uint32_t layout);
   void pointerMotion(double x, double y, uint32_t ms);
   void pointerLeave();
+  // Raw mouse motion, sent alongside pointerMotion. While the pointer is locked
+  // it is all the app gets, and the host should hide and pin its own cursor.
+  void pointerRelative(double dx, double dy, uint32_t ms);
+  bool pointerLocked() const;
+  bool takeCursorHint(double* x, double* y);  // where the app wants the cursor after unlocking
+  const Cursor& cursor() const;
   void pointerButton(uint32_t evdevButton, bool down, uint32_t ms);
   void pointerAxis(double dx, double dy, uint32_t ms);  // wheel clicks, +y = down
   void key(uint32_t evdevKey, bool down, uint32_t ms);

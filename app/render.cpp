@@ -1,5 +1,6 @@
 #include "render.h"
 
+#include <librsvg/rsvg.h>
 #include <pango/pangocairo.h>
 #include <png.h>
 
@@ -94,6 +95,30 @@ PangoLayout* layoutFor(cairo_t* c, const std::string& s, int px) {
   pango_font_description_free(d);
   pango_layout_set_text(l, s.c_str(), int(s.size()));
   return l;
+}
+
+bool drawIcon(cairo_t* c, const std::string& path, double x, double y, double size) {
+  bool ok = false;
+  cairo_save(c);
+  if (path.size() > 4 && path.substr(path.size() - 4) == ".png") {
+    cairo_surface_t* s = cairo_image_surface_create_from_png(path.c_str());
+    int w = cairo_image_surface_get_width(s), h = cairo_image_surface_get_height(s);
+    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS && w > 0 && h > 0) {
+      double k = size / std::max(w, h);
+      cairo_translate(c, x + (size - w * k) / 2, y + (size - h * k) / 2);
+      cairo_scale(c, k, k);
+      cairo_set_source_surface(c, s, 0, 0);
+      cairo_paint(c);
+      ok = true;
+    }
+    cairo_surface_destroy(s);
+  } else if (RsvgHandle* r = rsvg_handle_new_from_file(path.c_str(), nullptr)) {
+    RsvgRectangle box{x, y, size, size};
+    ok = rsvg_handle_render_document(r, c, &box, nullptr);
+    g_object_unref(r);
+  }
+  cairo_restore(c);
+  return ok;
 }
 
 }  // namespace
@@ -251,7 +276,7 @@ Renderer::Tex Renderer::text(const std::string& s, int px, bool pill) {
   return cache_[key] = t;
 }
 
-Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::string& tag) {
+Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::string& tag, const std::string& icon) {
   std::string key = "c" + tag + "\n" + title;
   if (auto it = cache_.find(key); it != cache_.end()) return it->second;
   Tex t;
@@ -262,10 +287,12 @@ Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::s
     cairo_set_source(c, g);
     cairo_paint(c);
     cairo_pattern_destroy(g);
-    cairo_set_source_rgba(c, 1, 1, 1, 0.16);
-    cairo_arc(c, 96, 178, 56, 0, 2 * M_PI);
-    cairo_arc_negative(c, 96, 178, 14, 2 * M_PI, 0);
-    cairo_fill(c);
+    if (icon.empty() || !drawIcon(c, icon, 50, 118, 108)) {
+      cairo_set_source_rgba(c, 1, 1, 1, 0.16);
+      cairo_arc(c, 103, 172, 56, 0, 2 * M_PI);
+      cairo_arc_negative(c, 103, 172, 14, 2 * M_PI, 0);
+      cairo_fill(c);
+    }
     cairo_set_source_rgba(c, 0, 0, 0, 0.45);
     cairo_rectangle(c, 0, 0, 14, 256);
     cairo_fill(c);
@@ -279,8 +306,14 @@ Renderer::Tex Renderer::caseCover(const std::string& title, V3 col, const std::s
     pango_cairo_show_layout(c, l);
     g_object_unref(l);
     if (!tag.empty()) {
-      cairo_move_to(c, 78, 148);
-      l = layoutFor(c, tag, 46);
+      cairo_set_source_rgba(c, 0, 0, 0, 0.6);
+      cairo_arc(c, 164, 228, 23, 0, 2 * M_PI);
+      cairo_fill(c);
+      cairo_set_source_rgb(c, 1, 1, 1);
+      l = layoutFor(c, tag, 32);
+      int tw, th;
+      pango_layout_get_pixel_size(l, &tw, &th);
+      cairo_move_to(c, 164 - tw / 2.0, 228 - th / 2.0);
       pango_cairo_show_layout(c, l);
       g_object_unref(l);
     }

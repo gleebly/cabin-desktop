@@ -11,7 +11,7 @@
 namespace cabin {
 
 struct AppCase {
-  std::string name;
+  std::string name, icon;  // icon: file path, may be empty
   std::vector<std::string> argv;  // what to spawn; empty if a running app opened this window itself
   std::string dir;
   pid_t pid = 0;      // 0: not started
